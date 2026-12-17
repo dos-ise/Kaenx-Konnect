@@ -173,35 +173,55 @@ namespace Kaenx.Konnect.Classes.Helper
         }
 
         /// <summary>
-        /// Anzeigename eines Herstellers, wobei ein Projekt-Master (aus der knxproj) Vorrang hat:
-        /// dort stehen die aktuellen, in ETS sichtbaren Namen (z.B. "MDT technologies GmbH"),
-        /// während das eingebettete Asset einen älteren Stand enthält ("MDT technologies").
+        /// Anzeigename eines Herstellers, wobei ein Projekt-Master (aus der knxproj) Vorrang hat.
+        /// Der Projekt-Master ist aber oft älter als das eingebettete Asset: ETS6 exportiert den
+        /// Master, der beim Anlegen des Projekts aktuell war (z.B. Version 289). Neuere Hersteller
+        /// heißen dort anders ("MDT technologies" statt "MDT technologies GmbH") und haben teils
+        /// noch kein Bestellnummernskript. Deshalb darf ein Eintrag aus dem Projekt-Master das
+        /// eingebettete Asset nur ergänzen, nicht verdrängen, wenn dieses ihn genauer kennt.
         /// </summary>
         public static string? GetManufacturerName(ushort knxManufacturerId, XDocument? projectMaster)
         {
-            if (projectMaster?.Root != null)
-            {
-                string wanted = knxManufacturerId.ToString();
-                string? fromProject = projectMaster.Root
-                    .Descendants(XName.Get("Manufacturer", projectMaster.Root.Name.NamespaceName))
-                    .FirstOrDefault(m => m.Attribute("KnxManufacturerId")?.Value == wanted)
-                    ?.Attribute("Name")?.Value;
-                if (!string.IsNullOrEmpty(fromProject)) return fromProject;
-            }
+            string wanted = knxManufacturerId.ToString();
 
-            return GetManufacturerName(knxManufacturerId);
+            string? fromProject = FindManufacturerName(projectMaster, wanted);
+            string? fromEmbedded = FindManufacturerName(GetKnxMaster(), wanted);
+
+            if (fromEmbedded is null) return fromProject;
+            if (fromProject is null) return fromEmbedded;
+
+            // Das Asset gilt als aktueller, wenn es den Hersteller überhaupt erst kennt oder ihn
+            // unter einem längeren (vollständigeren) Namen führt.
+            if (!ManufacturerExists(projectMaster, wanted)) return fromEmbedded;
+            return fromEmbedded.Length >= fromProject.Length ? fromEmbedded : fromProject;
         }
+
+        private static string? FindManufacturerName(XDocument? master, string knxManufacturerId)
+        {
+            if (master?.Root == null) return null;
+            return master.Root
+                         .Descendants(XName.Get("Manufacturer", master.Root.Name.NamespaceName))
+                         .FirstOrDefault(m => m.Attribute("KnxManufacturerId")?.Value == knxManufacturerId)
+                         ?.Attribute("Name")?.Value;
+        }
+
+        private static bool ManufacturerExists(XDocument? master, string knxManufacturerId) =>
+            master?.Root != null &&
+            master.Root.Descendants(XName.Get("Manufacturer", master.Root.Name.NamespaceName))
+                       .Any(m => m.Attribute("KnxManufacturerId")?.Value == knxManufacturerId);
 
         /// <summary>
         /// Das <c>OrderNumberFormattingScript</c>-Element eines Herstellers als XML-Fragment.
         /// ETS6 wertet es aus, um aus den Rohbytes die angezeigte Bestellnummer zu bilden.
+        /// Das eingebettete Asset hat Vorrang: der Projekt-Master ist der Stand vom Anlegen des
+        /// Projekts und kann ein älteres oder gar kein Skript enthalten.
         /// Liefert null, wenn der Hersteller kein Skript hinterlegt hat.
         /// </summary>
         public static string? GetOrderNumberScript(ushort knxManufacturerId, XDocument? projectMaster = null)
         {
             string wanted = knxManufacturerId.ToString();
 
-            foreach (XDocument? master in new[] { projectMaster, GetKnxMaster() })
+            foreach (XDocument? master in new[] { GetKnxMaster(), projectMaster })
             {
                 if (master?.Root == null) continue;
                 XElement? manufacturer = master.Root
