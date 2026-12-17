@@ -1052,6 +1052,25 @@ namespace Kaenx.Konnect.Classes
             return true;
         }
 
+        /// <summary>
+        /// Hersteller- und Applikationskennungen gelten als nicht belegt, wenn sie
+        /// gelöscht (FF FF) oder auf Null gesetzt (00 00) sind.
+        /// </summary>
+        private static bool IsUnsetId(byte[] raw)
+        {
+            if (raw.Length == 0) return true;
+
+            bool allZero = true;
+            bool allOnes = true;
+            foreach (byte b in raw)
+            {
+                if (b != 0x00) allZero = false;
+                if (b != 0xFF) allOnes = false;
+            }
+
+            return allZero || allOnes;
+        }
+
         private static bool TryParseMask(string maskId, out ushort mask)
         {
             mask = 0;
@@ -1195,7 +1214,7 @@ namespace Kaenx.Konnect.Classes
             try
             {
                 byte[] raw = await resources.ReadAsync(this, "DeviceManufacturerId");
-                if (!IsErasedWord(raw) && raw.Length > 0)
+                if (raw.Length > 0 && !IsUnsetId(raw))
                 {
                     if (raw.Length >= 2)
                     {
@@ -1449,7 +1468,7 @@ namespace Kaenx.Konnect.Classes
             try
             {
                 byte[] raw = await resources.ReadAsync(this, "ApplicationId");
-                if (raw.Length > 0 && !IsErasedWord(raw))
+                if (raw.Length > 0 && !IsUnsetId(raw))
                 {
                     info.AppProgramName = FormatApplicationId(raw, info.ManufacturerName,
                         out ushort manuId, out ushort appNo, out byte appVersion);
@@ -1499,10 +1518,9 @@ namespace Kaenx.Konnect.Classes
             try
             {
                 byte[] raw = await resources.ReadAsync(this, "PeiprogId");
-                if (raw.Length > 0 && !IsErasedWord(raw))
+                if (raw.Length > 0 && !IsUnsetId(raw))
                 {
-                    info.App2Name = FormatApplicationId(raw, info.ManufacturerName, out _, out _, out _);
-                    info.PeiprogIdText = BitConverter.ToString(raw).Replace("-", "");
+                    info.App2Name = FormatApplicationId(raw, null, out _, out _, out _);                    info.PeiprogIdText = BitConverter.ToString(raw).Replace("-", "");
                 }
             }
             catch { }
