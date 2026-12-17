@@ -418,6 +418,59 @@ namespace Kaenx.Konnect.Classes
         /// <exception cref="Kaenx.Konnect.Exceptions.NotSupportedException">Wenn Gerät Ressource nicht unterstützt</exception>
         public async Task ResourceWrite(string resourceId, byte[] data, uint startIndex = 1, uint count = 1)
         {
+            await ResourceWrite(resourceId, data, false, startIndex, count);
+        }
+
+        /// <summary>
+        /// Prüft, ob die Maske dieses Gerätes verifizierte Speicherschreibvorgänge unterstützt.
+        /// Ohne bekannte Maske wird <c>false</c> geliefert; die Rückleseprüfung bleibt dann die
+        /// einzige Verifikation.
+        /// </summary>
+        private bool SupportsMemoryVerify()
+        {
+            return !string.IsNullOrEmpty(_mask) && GetFeature("VerifyMode") == "1";
+        }
+
+        /// <summary>
+        /// Liefert die Definition einer Ressource für die Maske dieses Gerätes. Kennt die Maske die
+        /// Ressource nicht, wird eine Definition mit <see cref="AddressSpace.None"/> zurückgegeben.
+        /// </summary>
+        /// <param name="resourceId">Name der Ressource (z.B. ProgrammingMode)</param>
+        /// <exception cref="DeviceNotConnectedException" />
+        public async Task<DeviceResource> GetResource(string resourceId)
+        {
+            if (!_isConnected && !_isIndividual)
+                throw new DeviceNotConnectedException();
+
+            string maskId = await GetMaskVersion();
+            try
+            {
+                return ResourcenHelper.GetDeviceResource(resourceId, maskId);
+            }
+            catch
+            {
+                return new DeviceResource { Name = resourceId, AddressSpace = AddressSpace.None };
+            }
+        }
+
+        /// <summary>
+        /// Schreibt den Wert in die Property des Gerätes.
+        /// </summary>
+        /// <param name="resourceId">Name der Ressource (z.B. ProgrammingMode)</param>
+        /// <param name="data">Daten die geschrieben werden sollen</param>
+        /// <param name="waitForResponse">
+        /// Bei <c>true</c> wird auf die Antwort des Gerätes (<c>A_PropertyValueResponse</c>)
+        /// gewartet, statt nur die Link-Layer-Bestätigung des Interfaces abzuwarten. Nur damit ist
+        /// die tatsächliche Übernahme durch das Gerät prüfbar. Für Speicher-Ressourcen wird
+        /// stattdessen die Rücklesebestätigung des Schreibvorgangs geprüft.
+        /// </param>
+        /// <param name="startIndex">Startindex innerhalb der Property</param>
+        /// <param name="count">Anzahl der Elemente</param>
+        /// <returns>Antwort des Gerätes; <c>null</c> wenn nicht darauf gewartet wurde</returns>
+        /// <exception cref="Kaenx.Konnect.Exceptions.NotSupportedException">Wenn Gerät Ressource nicht unterstützt</exception>
+        /// <exception cref="System.TimeoutException" />
+        public async Task<PropertyValueResponse?> ResourceWrite(string resourceId, byte[] data, bool waitForResponse, uint startIndex = 1, uint count = 1)
+        {
             if (!_isConnected && !_isIndividual)
                 throw new DeviceNotConnectedException();
 
@@ -433,17 +486,19 @@ namespace Kaenx.Konnect.Classes
             {
                 case AddressSpace.SystemProperty:
                 case AddressSpace.Property:
-                    await PropertyWrite(resource.InterfaceObjectRef, resource.PropertyID, data, startIndex, count);
-                    break;
+                    return await PropertyWrite(resource.InterfaceObjectRef, resource.PropertyID, data, startIndex, count, waitForResponse);
 
                 case AddressSpace.StandardMemory:
-                    await MemoryWrite(resource.Address, data);
-                    break;
+                    // Speicher kennt keine Eigenschaftsantwort. Mit verify:true vergleicht das Gerät
+                    // die geschriebenen Bytes und antwortet nur bei Übereinstimmung. Ältere Masken
+                    // (u.a. BCU1) können das nicht; dort bleibt nur die Rückleseprüfung des Aufrufers.
+                    await MemoryWrite(resource.Address, data, null, waitForResponse && SupportsMemoryVerify());
+                    return null;
 
                 case AddressSpace.RelativeMemoy:
                     uint addr = await PropertyRead<uint>(resource.InterfaceObjectRef, resource.PropertyID);
-                    await MemoryWrite(addr, data);
-                    break;
+                    await MemoryWrite(addr, data, null, waitForResponse && SupportsMemoryVerify());
+                    return null;
 
                 case AddressSpace.None:
                     throw new Exceptions.NotSupportedException($"Ressource {resourceId} ist für Maske {maskId} nicht definiert");

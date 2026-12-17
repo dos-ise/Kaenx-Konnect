@@ -1,4 +1,5 @@
 ﻿using Kaenx.Konnect.Addresses;
+using Kaenx.Konnect.Classes.Helper;
 using Kaenx.Konnect.Connections;
 using Kaenx.Konnect.EMI.DataMessages;
 using Kaenx.Konnect.EMI.LData;
@@ -122,18 +123,23 @@ namespace Kaenx.Konnect.Classes
             }
         }
 
-        public async Task SetProgrammingMode(UnicastAddress address, bool enable)
+        /// <summary>
+        /// Schaltet den Programmiermodus und liefert den vom Gerät bestätigten Zustand zurück.
+        /// </summary>
+        /// <remarks>
+        /// Ein Schreibbefehl allein genügt nicht: das Interface bestätigt nur den Link-Layer-Empfang.
+        /// Deshalb wird die Antwort des Gerätes auf <c>A_PropertyValueWrite</c> abgewartet und
+        /// anschließend der Wert zurückgelesen. Bleibt die Bestätigung aus, ändert sich der
+        /// Programmiermodus nicht und es wird eine <see cref="TimeoutException"/> geworfen.
+        /// </remarks>
+        /// <returns>Zustand nach dem Zurücklesen.</returns>
+        public async Task<bool> SetProgrammingMode(UnicastAddress address, bool enable)
         {
             var device = new BusDevice(address, _conn);
             await device.Connect(onlyConnect: true);  // ← true!
             try
             {
-                byte[] current = await ReadProgrammingModeBytes(device);
-                byte currentValue = current.Length > 0 ? current[0] : (byte)0x00;
-                byte newValue = enable
-                    ? (byte)(currentValue | 0x01)
-                    : (byte)(currentValue & 0xFE);
-                await device.ResourceWrite("ProgrammingMode", new byte[] { newValue });
+                return await WriteProgrammingMode(device, enable);
             }
             finally
             {
@@ -148,18 +154,57 @@ namespace Kaenx.Konnect.Classes
             try
             {
                 byte[] current = await ReadProgrammingModeBytes(device);
-                byte currentValue = current.Length > 0 ? current[0] : (byte)0x00;
-                bool isActive = (currentValue & 0x01) != 0;
-                byte newValue = isActive
-                    ? (byte)(currentValue & 0xFE)
-                    : (byte)(currentValue | 0x01);
-                await device.ResourceWrite("ProgrammingMode", new byte[] { newValue });
-                return !isActive;
+                bool isActive = current.Length > 0 && (current[0] & 0x01) != 0;
+                return await WriteProgrammingMode(device, !isActive);
             }
             finally
             {
                 await device.Disconnect();
             }
+        }
+
+        /// <summary>
+        /// Schreibt Bit 0 des Programmiermodus und prüft die Übernahme durch das Gerät.
+        /// </summary>
+        /// <remarks>
+        /// Das Byte enthält weitere Statusbits, deren Bedeutung von der Maske abhängt. Kann das
+        /// aktuelle Byte nicht gelesen werden, wird deshalb nicht geschrieben (sonst würden diese
+        /// Bits überschrieben). Bei BCU1-Geräten entspricht der Programmiermodus dem gesamten Byte
+        /// an Adresse 96, daher enthält <see cref="DeviceResource.Flavour"/> hierfür den Hinweis.
+        /// </remarks>
+        private static async Task<bool> WriteProgrammingMode(BusDevice device, bool enable)
+        {
+            DeviceResource resource = await device.GetResource("ProgrammingMode");
+            byte[] current = await ReadProgrammingModeBytes(device);
+
+            // BCU1 speichert den Programmiermodus als eigenes Byte; bei allen anderen Masken ist
+            // Bit 0 nur ein Teil eines Statusbytes.
+            bool wholeByte = resource.Flavour == "ProgrammingMode_Bcu1";
+
+            if (current.Length == 0 && !wholeByte)
+                throw new InvalidOperationException(
+                    "Programmiermodus konnte nicht gelesen werden; Schreiben würde andere Statusbits überschreiben");
+
+            byte baseValue = current.Length > 0 ? current[0] : (byte)0x00;
+            byte newValue = enable
+                ? (byte)(baseValue | 0x01)
+                : (byte)(baseValue & 0xFE);
+
+            if (current.Length > 0 && wholeByte)
+                newValue = enable ? (byte)0x01 : (byte)0x00;
+
+            await device.ResourceWrite("ProgrammingMode", new byte[] { newValue }, waitForResponse: true);
+
+            byte[] verify = await ReadProgrammingModeBytes(device);
+            if (verify.Length == 0)
+                throw new InvalidOperationException("Programmiermodus konnte nach dem Schreiben nicht zurückgelesen werden");
+
+            bool accepted = (verify[0] & 0x01) != 0;
+            if (accepted != enable)
+                throw new InvalidOperationException(
+                    $"Gerät hat den Programmiermodus nicht übernommen (gesendet: {(enable ? "Ein" : "Aus")}, gelesen: {(accepted ? "Ein" : "Aus")})");
+
+            return accepted;
         }
 
         /// <summary>

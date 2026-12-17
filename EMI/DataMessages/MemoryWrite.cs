@@ -50,8 +50,9 @@ namespace Kaenx.Konnect.EMI.DataMessages
         {
             List<byte> data = new List<byte>();
             data.Add((byte)Count);
-            data.Add((byte)((Address >> 8) & 0xFF));
+            // Auf dem Bus wird die Adresse niederwertig-zuerst übertragen (siehe MemoryRead.GetBytesCemi).
             data.Add((byte)(Address & 0xFF));
+            data.Add((byte)((Address >> 8) & 0xFF));
             data.AddRange(Data);
 
             return data.ToArray();
@@ -69,8 +70,9 @@ namespace Kaenx.Konnect.EMI.DataMessages
 
         public void ParseDataCemi(byte[] data)
         {
+            // Auf dem Bus wird die Adresse niederwertig-zuerst übertragen (siehe MemoryWrite/MemoryRead.GetBytesCemi).
             Count = data[0];
-            Address = ((uint)data[1] << 8) | data[2];
+            Address = ((uint)data[2] << 8) | data[1];
             Data = data.Skip(3).ToArray();
         }
 
