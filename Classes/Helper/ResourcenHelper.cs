@@ -173,27 +173,28 @@ namespace Kaenx.Konnect.Classes.Helper
         }
 
         /// <summary>
-        /// Anzeigename eines Herstellers, wobei ein Projekt-Master (aus der knxproj) Vorrang hat.
-        /// Der Projekt-Master ist aber oft älter als das eingebettete Asset: ETS6 exportiert den
-        /// Master, der beim Anlegen des Projekts aktuell war (z.B. Version 289). Neuere Hersteller
-        /// heißen dort anders ("MDT technologies" statt "MDT technologies GmbH") und haben teils
-        /// noch kein Bestellnummernskript. Deshalb darf ein Eintrag aus dem Projekt-Master das
-        /// eingebettete Asset nur ergänzen, nicht verdrängen, wenn dieses ihn genauer kennt.
+        /// Anzeigename eines Herstellers. Der Projekt-Master aus der knxproj ist der Stand, der
+        /// beim Anlegen des Projekts aktuell war, und kann deutlich älter sein als das eingebettete
+        /// Asset (z.B. Version 224 bzw. 289 gegen 330). Ältere Stände führen umbenannte Hersteller
+        /// unter dem alten Namen ("MDT technologies" statt "MDT technologies GmbH"). Deshalb gewinnt
+        /// der Master mit der höheren <c>Version</c>; fehlt der Hersteller dort, wird der andere
+        /// befragt.
         /// </summary>
         public static string? GetManufacturerName(ushort knxManufacturerId, XDocument? projectMaster)
         {
             string wanted = knxManufacturerId.ToString();
+            XDocument embedded = GetKnxMaster();
 
-            string? fromProject = FindManufacturerName(projectMaster, wanted);
-            string? fromEmbedded = FindManufacturerName(GetKnxMaster(), wanted);
+            if (IsNewer(projectMaster, embedded))
+            {
+                string? fromProject = FindManufacturerName(projectMaster, wanted);
+                if (!string.IsNullOrEmpty(fromProject)) return fromProject;
+            }
 
-            if (fromEmbedded is null) return fromProject;
-            if (fromProject is null) return fromEmbedded;
+            string? fromEmbedded = FindManufacturerName(embedded, wanted);
+            if (!string.IsNullOrEmpty(fromEmbedded)) return fromEmbedded;
 
-            // Das Asset gilt als aktueller, wenn es den Hersteller überhaupt erst kennt oder ihn
-            // unter einem längeren (vollständigeren) Namen führt.
-            if (!ManufacturerExists(projectMaster, wanted)) return fromEmbedded;
-            return fromEmbedded.Length >= fromProject.Length ? fromEmbedded : fromProject;
+            return FindManufacturerName(projectMaster, wanted);
         }
 
         private static string? FindManufacturerName(XDocument? master, string knxManufacturerId)
@@ -205,36 +206,52 @@ namespace Kaenx.Konnect.Classes.Helper
                          ?.Attribute("Name")?.Value;
         }
 
-        private static bool ManufacturerExists(XDocument? master, string knxManufacturerId) =>
-            master?.Root != null &&
-            master.Root.Descendants(XName.Get("Manufacturer", master.Root.Name.NamespaceName))
-                       .Any(m => m.Attribute("KnxManufacturerId")?.Value == knxManufacturerId);
+        /// <summary>
+        /// Ist <paramref name="candidate"/> neuer als <paramref name="reference"/>? Verglichen wird
+        /// das <c>Version</c>-Attribut von <c>MasterData</c>. Lässt sich die Version eines der
+        /// Bäume nicht lesen, gilt der Kandidat als nicht neuer.
+        /// </summary>
+        private static bool IsNewer(XDocument? candidate, XDocument reference) =>
+            ReadMasterVersion(candidate) > ReadMasterVersion(reference);
+
+        private static int ReadMasterVersion(XDocument? master)
+        {
+            XElement? masterData = master?.Root?.Elements()
+                .FirstOrDefault(e => e.Name.LocalName == "MasterData");
+            return int.TryParse((string?)masterData?.Attribute("Version"), out int version) ? version : 0;
+        }
 
         /// <summary>
         /// Das <c>OrderNumberFormattingScript</c>-Element eines Herstellers als XML-Fragment.
         /// ETS6 wertet es aus, um aus den Rohbytes die angezeigte Bestellnummer zu bilden.
-        /// Das eingebettete Asset hat Vorrang: der Projekt-Master ist der Stand vom Anlegen des
-        /// Projekts und kann ein älteres oder gar kein Skript enthalten.
+        /// Es gilt dieselbe Vorrang-Regel wie beim Herstellernamen: der neuere Master gewinnt,
+        /// der ältere wird nur befragt, wenn dort ein Skript hinterlegt ist.
         /// Liefert null, wenn der Hersteller kein Skript hinterlegt hat.
         /// </summary>
         public static string? GetOrderNumberScript(ushort knxManufacturerId, XDocument? projectMaster = null)
         {
+            XDocument embedded = GetKnxMaster();
+            XDocument? newer = IsNewer(projectMaster, embedded) ? projectMaster : embedded;
+            XDocument? older = ReferenceEquals(newer, embedded) ? projectMaster : embedded;
+
+            return FindOrderNumberScript(newer, knxManufacturerId)
+                ?? FindOrderNumberScript(older, knxManufacturerId);
+        }
+
+        private static string? FindOrderNumberScript(XDocument? master, ushort knxManufacturerId)
+        {
+            if (master?.Root == null) return null;
+
             string wanted = knxManufacturerId.ToString();
+            XElement? manufacturer = master.Root
+                .Descendants(XName.Get("Manufacturer", master.Root.Name.NamespaceName))
+                .FirstOrDefault(m => m.Attribute("KnxManufacturerId")?.Value == wanted);
+            if (manufacturer == null) return null;
 
-            foreach (XDocument? master in new[] { GetKnxMaster(), projectMaster })
-            {
-                if (master?.Root == null) continue;
-                XElement? manufacturer = master.Root
-                    .Descendants(XName.Get("Manufacturer", master.Root.Name.NamespaceName))
-                    .FirstOrDefault(m => m.Attribute("KnxManufacturerId")?.Value == wanted);
-                if (manufacturer == null) continue;
+            XElement? script = manufacturer.Element(XName.Get("OrderNumberFormattingScript", master.Root.Name.NamespaceName));
+            if (script == null || string.IsNullOrWhiteSpace(script.Value)) return null;
 
-                XElement? script = manufacturer.Element(XName.Get("OrderNumberFormattingScript", master.Root.Name.NamespaceName));
-                if (script != null && !string.IsNullOrWhiteSpace(script.Value))
-                    return "<OrderNumberFormattingScript>" + script.Value + "</OrderNumberFormattingScript>";
-            }
-
-            return null;
+            return "<OrderNumberFormattingScript>" + script.Value + "</OrderNumberFormattingScript>";
         }
 
         private static XElement? FindMask(XDocument master, string maskId)

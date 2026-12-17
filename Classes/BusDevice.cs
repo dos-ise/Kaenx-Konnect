@@ -1520,7 +1520,8 @@ namespace Kaenx.Konnect.Classes
                 byte[] raw = await resources.ReadAsync(this, "PeiprogId");
                 if (raw.Length > 0 && !IsUnsetId(raw))
                 {
-                    info.App2Name = FormatApplicationId(raw, null, out _, out _, out _);                    info.PeiprogIdText = BitConverter.ToString(raw).Replace("-", "");
+                    info.App2Name = FormatApplicationId(raw, null, out _, out _, out _);
+                    info.PeiprogIdText = BitConverter.ToString(raw).Replace("-", "");
                 }
             }
             catch { }
