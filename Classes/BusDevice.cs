@@ -37,6 +37,7 @@ namespace Kaenx.Konnect.Classes
         private Dictionary<int, ResponseHelper> responses = new Dictionary<int, ResponseHelper>();
         private Dictionary<int, CancellationTokenSource?> acks = new Dictionary<int, CancellationTokenSource?>();
         private Dictionary<string, string> features = new Dictionary<string, string>();
+        private Dictionary<string, int> _elementCounts = new Dictionary<string, int>();
         private int timeoutForData = 3000;
 
         private byte _seqNum = 0;
@@ -228,8 +229,7 @@ namespace Kaenx.Konnect.Classes
             if (_mask != "") return _mask;
 
             _mask = await DeviceDescriptorRead();
-            return _mask;
-        }
+            return _mask;        }
 
 
         /// <summary>
@@ -286,9 +286,19 @@ namespace Kaenx.Konnect.Classes
 
             try
             {
-                MaxFrameLength = await PropertyRead<short>(0, 56);
-                if (MaxFrameLength < 15) MaxFrameLength = 15;
-                await GetMaskVersion();
+                // PID 56 nur abfragen, wenn die Maske die Property kennt: ein ungefiltertes
+                // PropertyRead auf Masken ohne MaxApduLength lässt viele Geräte (z. B. Gira mit
+                // MV-FFFF-Deskriptor) verstummen.
+                string maskId = await GetMaskVersion();
+                if (MaskDefinesResource(maskId, "MaxApduLength"))
+                {
+                    int apdu = await PropertyRead<short>(0, 56);
+                    MaxFrameLength = apdu < 15 ? 15 : apdu;
+                }
+                else
+                {
+                    MaxFrameLength = 15;
+                }
             }
             catch
             {
@@ -296,7 +306,8 @@ namespace Kaenx.Konnect.Classes
                 Debug.WriteLine("Bus Device | Gerät hat die Property MaxAPDU nicht. Es wird von 15 ausgegangen");
                 if (!_isIndividual)
                 {
-                    await Disconnect();
+                    _isConnected = false;
+                    try { await Disconnect(); } catch { }
                     await Connect(true);
                 }
             }
@@ -421,6 +432,7 @@ namespace Kaenx.Konnect.Classes
             switch (resource.AddressSpace)
             {
                 case AddressSpace.SystemProperty:
+                case AddressSpace.Property:
                     await PropertyWrite(resource.InterfaceObjectRef, resource.PropertyID, data, startIndex, count);
                     break;
 
@@ -432,6 +444,9 @@ namespace Kaenx.Konnect.Classes
                     uint addr = await PropertyRead<uint>(resource.InterfaceObjectRef, resource.PropertyID);
                     await MemoryWrite(addr, data);
                     break;
+
+                case AddressSpace.None:
+                    throw new Exceptions.NotSupportedException($"Ressource {resourceId} ist für Maske {maskId} nicht definiert");
 
                 default:
                     throw new Exception("AddressSpace not found or unknown");
@@ -503,7 +518,8 @@ namespace Kaenx.Konnect.Classes
             switch (resource.AddressSpace)
             {
                 case AddressSpace.SystemProperty:
-                    return await PropertyRead<T>(resource.InterfaceObjectRef, resource.PropertyID);
+                case AddressSpace.Property:
+                    return await PropertyRead<T>(resource.InterfaceObjectRef, resource.PropertyID, 1, (uint)Math.Max(resource.Length, 1));
 
                 case AddressSpace.StandardMemory:
                     if (onlyAddress)
@@ -514,7 +530,14 @@ namespace Kaenx.Konnect.Classes
                 case AddressSpace.RelativeMemoy:
                     int addr = await PropertyRead<int>(resource.InterfaceObjectRef, resource.PropertyID);
                     byte[] data = await MemoryRead((uint)addr, resource.Length);
-                    return (T)Convert.ChangeType(data, typeof(T));
+                    return (T)(object)data;
+
+                case AddressSpace.Adc:
+                    byte[] adc = await AdcRead(resource.AdcChannel, AdcSampleCount);
+                    return (T)(object)adc;
+
+                case AddressSpace.None:
+                    throw new Exceptions.NotSupportedException($"Ressource {resourceId} ist für Maske {maskId} nicht definiert");
             }
 
             //TODO property aus knx_master auslesen
@@ -522,6 +545,91 @@ namespace Kaenx.Konnect.Classes
             if (objt == null)
                 throw new Exception("Data kann nicht in angegebenen Type konvertiert werden. " + typeof(T).ToString());
             return (T)objt;
+        }
+
+        /// <summary>
+        /// Liest eine Ressource byteweise und berücksichtigt dabei die vom Gerät gemeldete
+        /// Elementanzahl.
+        /// </summary>
+        /// <remarks>
+        /// Die Längenangaben aus <c>knx_master.xml</c> sind nur Obergrenzen. Geräte beantworten einen
+        /// <c>A_PropertyValueRead</c> mit dem Rückgabecode „keine Elemente“ (0), wenn <c>count</c> die
+        /// tatsächliche Elementanzahl der Property überschreitet – die Antwort enthält dann keine
+        /// Nutzdaten. Deshalb wird die Anzahl vorher über <c>A_PropertyDescriptionRead</c> bestimmt.
+        /// </remarks>
+        public async Task<byte[]> ResourceReadBytes(string resourceId)
+        {
+            if (!_isConnected && !_isIndividual)
+            {
+                // Während der langen Auslesesequenz kann das Gerät die Tunneling-Verbindung
+                // trennen (A_Disconnect). Das ist kein Fehlerfall für die Anzeige: die
+                // Verbindung wird einmal neu aufgebaut und der Wert erneut gelesen.
+                await Connect(true);
+            }
+
+            string maskId = await GetMaskVersion();
+            DeviceResource resource = ResourcenHelper.GetDeviceResource(resourceId, maskId);
+
+            switch (resource.AddressSpace)
+            {
+                case AddressSpace.SystemProperty:
+                case AddressSpace.Property:
+                    return await PropertyReadSafeAsync(resource.InterfaceObjectRef, resource.PropertyID, Math.Max(resource.Length, 1));
+
+                case AddressSpace.StandardMemory:
+                    return await MemoryRead(resource.Address, resource.Length);
+
+                case AddressSpace.RelativeMemoy:
+                    int addr = await PropertyRead<int>(resource.InterfaceObjectRef, resource.PropertyID);
+                    return await MemoryRead((uint)addr, resource.Length);
+
+                case AddressSpace.Adc:
+                    return await AdcRead(resource.AdcChannel, AdcSampleCount);
+
+                case AddressSpace.None:
+                    throw new Exceptions.NotSupportedException($"Ressource {resourceId} ist für Maske {maskId} nicht definiert");
+            }
+
+            throw new Exceptions.NotSupportedException($"Ressource {resourceId} ist für Maske {maskId} nicht lesbar");
+        }
+
+        /// <summary>
+        /// Liest eine Property und begrenzt <paramref name="count"/> auf die vom Gerät gemeldete
+        /// Elementanzahl bzw. die größte in einem Telegramm übertragbare Anzahl.
+        /// </summary>
+        public async Task<byte[]> PropertyReadSafeAsync(uint objIdx, uint propId, int desiredLength, uint start = 1)
+        {
+            int available = await ReadElementCountAsync(objIdx, propId, desiredLength);
+            int limit = MaxFrameLength - 3;
+            if (limit < 1) limit = 1;
+            if (limit > 15) limit = 15;
+            uint count = (uint)Math.Min(Math.Min(Math.Max(available, 1), desiredLength), limit);
+            return await PropertyRead(objIdx, propId, start, count);
+        }
+
+        /// <summary>
+        /// Anzahl der ADC-Einzelmessungen, die das Gerät zu einem Summenwert aufaddiert.
+        /// </summary>
+        /// <remarks>
+        /// Ein <c>A_ADC_Read</c> liefert nicht einen einzelnen Messwert, sondern die Summe über
+        /// <c>count</c> Messungen. ETS6 fordert immer 8 Messungen an und rechnet den Summenwert
+        /// anschließend herunter (z.B. Busspannung: <c>sum / 8 * 0.15 * 10</c>).
+        /// Mit <c>count = 1</c> entstehen daher um den Faktor 8 zu kleine Werte.
+        /// </remarks>
+        public const uint AdcSampleCount = 8;
+
+        /// <summary>
+        /// Liest einen ADC-Kanal (z.B. Busspannung, PEI-Typ bei BCU1).
+        /// </summary>
+        /// <param name="channel">ADC-Kanal (0-basiert, aus <c>knx_master.xml</c>)</param>
+        /// <param name="count">Anzahl der Einzelmessungen, die summiert werden. ETS6 nutzt 8.</param>
+        public async Task<byte[]> AdcRead(uint channel, uint count)
+        {
+            if (!_isConnected && !_isIndividual)
+                throw new DeviceNotConnectedException();
+
+            AdcResponse response = await WaitForData<AdcResponse>(new EMI.DataMessages.AdcRead(channel, count), _currentSeqNum);
+            return response.Data;
         }
         #endregion
 
@@ -537,7 +645,7 @@ namespace Kaenx.Konnect.Classes
         /// <returns>Property Wert</returns>
         public async Task<byte[]> PropertyRead(uint objIdx, uint propId, uint start = 1, uint count = 1)
         {
-            return await PropertyRead<byte[]>(objIdx, propId, count, start);
+            return await PropertyRead<byte[]>(objIdx, propId, start, count);
         }
 
         /// <summary>
@@ -902,321 +1010,843 @@ namespace Kaenx.Konnect.Classes
                 throw new DeviceNotConnectedException();
 
             DeviceDescriptorResponse response = await WaitForData<DeviceDescriptorResponse>(new DeviceDescriptorRead(), _currentSeqNum);
+            if (response.DescriptorData == null || response.DescriptorData.Length < 2)
+                throw new Exceptions.NotSupportedException("Gerät antwortet ohne gültigen Gerätedeskriptor");
             MaskVersion = (ushort)(response.DescriptorData[0] << 8 | response.DescriptorData[1]);
             _mask = "MV-" + BitConverter.ToString(response.DescriptorData).Replace("-", "");
+
+            // MV-FFFF ist keine echte Maske, sondern die Antwort eines Geräts, das seinen
+            // Descriptor nicht preisgibt. Dann gilt die Maske aus der knxproj.
+            if (IsUnknownDescriptor(MaskVersion.Value))
+            {
+                if (!string.IsNullOrEmpty(ProjectMaskVersion) && TryParseMask(ProjectMaskVersion!, out ushort projectMask))
+                {
+                    MaskVersion = projectMask;
+                    _mask = ProjectMaskVersion!;
+                }
+                else
+                {
+                    // Ohne Projektangabe bleibt die Maske unbekannt; sie darf nicht in die
+                    // Ressourcenauflösung gelangen (dort würde 0x0FFF falsche Felder liefern).
+                    MaskVersion = null;
+                }
+            }
+
             return _mask;
         }
 
+        private static bool IsUnknownDescriptor(ushort descriptor)
+            => (descriptor & 0x0FFF) == 0x0FFF;
+
+        /// <summary>
+        /// Prüft, ob ein Speicherbereich unprogrammiert ist (nur <c>FF</c>-Bytes). Solche Werte
+        /// sind kein Geräteinhalt und dürfen nicht in der Anzeige landen.
+        /// </summary>
+        private static bool IsErasedWord(byte[] raw)
+        {
+            if (raw.Length == 0) return false;
+
+            foreach (byte b in raw)
+                if (b != 0xFF) return false;
+
+            return true;
+        }
+
+        private static bool TryParseMask(string maskId, out ushort mask)
+        {
+            mask = 0;
+
+            // "MV-07B0" → 0x07B0; "MV-07B0-…" (Gerätevarianten) wird am ersten Bindestrich gekappt.
+            var id = maskId.StartsWith("MV-", StringComparison.OrdinalIgnoreCase) ? maskId[3..] : maskId;
+            var separator = id.IndexOf('-');
+            if (separator >= 0) id = id[..separator];
+
+            return id.Length == 4 &&
+                   ushort.TryParse(id, System.Globalization.NumberStyles.HexNumber, null, out mask);
+        }
+
+        /// <summary>
+        /// Ermittelt die maximal nutzbare APDU-Länge des Gerätes.
+        /// </summary>
+        /// <remarks>
+        /// Die Property <c>MaxApduLength</c> (PID 56) wird nur abgefragt, wenn die Maske sie laut
+        /// <c>knx_master.xml</c> überhaupt definiert. Ein ungefilterter Leseversuch auf Masken ohne
+        /// diese Ressource erzeugt ein Telegramm, auf das viele Geräte (z. B. Gira mit
+        /// <c>MV-FFFF</c>-Deskriptor) gar nicht mehr antworten – die Verbindung bleibt danach stumm.
+        /// </remarks>
         public async Task<int> ReadMaxAPDULength()
         {
-            ushort mediumIndependent = (ushort)((MaskVersion ?? 0) & 0x0fff);
-            switch (mediumIndependent)
+            MaxFrameLength = 15;
+
+            string maskId;
+            try
             {
-                case 0x07B0:
-                case 0x0920:
-                    MaxFrameLength = await PropertyRead<int>(0, 56);
-                    break;
-                default:
-                    throw new Exception("Unsupported MaskVersion " + mediumIndependent.ToString("X4"));
+                maskId = await GetMaskVersion();
             }
+            catch
+            {
+                return MaxFrameLength;
+            }
+
+            if (!MaskDefinesResource(maskId, "MaxApduLength"))
+                return MaxFrameLength;
+
+            try
+            {
+                byte[] raw = await PropertyReadSafeAsync(0, 56, 2);
+                if (raw.Length >= 2)
+                {
+                    int apdu = (raw[0] << 8) | raw[1];
+                    // Kleinere Werte als der TP1-Standardrahmen sind keine gültige APDU-Länge.
+                    if (apdu >= 15) MaxFrameLength = apdu;
+                }
+            }
+            catch { }
 
             return MaxFrameLength;
         }
 
+        /// <summary>Prüft, ob eine Maske die angegebene Ressource in <c>knx_master.xml</c> definiert.</summary>
+        private static bool MaskDefinesResource(string maskId, string resourceId)
+        {
+            try
+            {
+                return ResourcenHelper.GetDeviceResource(resourceId, maskId).AddressSpace != AddressSpace.None;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Liest die Geräteinformationen in der Reihenfolge und mit den Bezeichnungen der ETS6 aus.
+        /// Welche Felder ein Gerät überhaupt hat, steht in <c>knx_master.xml</c> pro Maske
+        /// (<c>HawkConfigurationData/Resource</c>); die Aufbereitung übernimmt
+        /// <see cref="DeviceInfoFormatter"/>.
+        /// </summary>
+        /// <remarks>
+        /// Die Methode wirft bewusst keine Exception: Geräte beantworten je nach Maskenprofil,
+        /// Programmierzustand und Buslast unterschiedliche Teilmengen. Nicht lesbare Werte bleiben
+        /// leer, die Anzeige blendet sie dann aus – so wie ETS6 Felder ohne Wert weglässt.
+        /// </remarks>
         public async Task<KnxDeviceInfo> ReadDeviceInfo()
         {
-            string maskVersion = await DeviceDescriptorRead();
+            KnxDeviceInfo info = new KnxDeviceInfo { IndividualAddress = _address };
 
-            var info = new KnxDeviceInfo
-            {
-                IndividualAddress = _address,
-                MaskVersion = MaskVersion ?? 0,
-                Descriptor = BitConverter.GetBytes(MaskVersion ?? 0),
-            };
-
-            // BCU1/BCU2 erkennen — diese unterstützen kein Property-Management
-            bool isBcu1 = (MaskVersion ?? 0) <= 0x0012;
-
-            if (isBcu1)
-            {
-                // ── BCU1: alles via Memory ────────────────────────────────────────
-
-                try
-                {
-                    byte[] d = await MemoryRead(0x0060, 1);
-                    info.ProgrammingMode = (d[0] & 0x01) != 0;
-                }
-                catch { }
-
-                try
-                {
-                    byte[] d = await MemoryRead(0x0101, 2);
-                    info.ManufacturerId = d;
-                }
-                catch { }
-
-                try
-                {
-                    byte[] d = await MemoryRead(0x0102, 2);
-                    info.DeviceType = (ushort)((d[0] << 8) | d[1]);
-                }
-                catch { }
-
-                try
-                {
-                    byte[] d = await MemoryRead(0x0104, 1);
-                    info.AppVersion = d[0];
-                }
-                catch { }
-
-                try
-                {
-                    byte[] d = await MemoryRead(0x00FD, 1);
-                    info.RunError = d[0];
-                }
-                catch { }
-
-                try
-                {
-                    byte[] d = await MemoryRead(0x00F0, 1);
-                    info.PeiType = d[0];
-                }
-                catch { }
-
-                try
-                {
-                    byte[] d = await MemoryRead(0x0106, 1);
-                    info.LoadState = d[0];
-                }
-                catch { }
-            }
-            else
-            {
-                // ── Moderne Geräte: Property-based ───────────────────────────────
-
-                try
-                {
-                    info.ProgrammingMode = (await PropertyRead(0, 0x01))[0] == 1;
-                }
-                catch { }
-
-                try
-                {
-                    info.SerialNumber = await PropertyRead(0, 0x0B);
-                }
-                catch { }
-
-                try
-                {
-                    info.ManufacturerId = await PropertyRead(0, 0x0C);
-                }
-                catch { }
-            }
-
-            // ── Bestellnummer / Firmware / PEI-Typ (Device Object) ─────────────
-            try { info.OrderNumber = ConvertRawData<string>(await PropertyRead(0, Pid.OrderInfo)); } catch { }
-            try { info.FirmwareVersion = "V" + (await PropertyRead<byte>(0, Pid.FirmwareRevision)).ToString("X2"); } catch { }
-            if (!isBcu1)
-            {
-                // BCU1 liest PeiType bereits per Memory weiter oben; hier für property-basierte Geräte nachholen
-                try { info.PeiType = await PropertyRead<byte>(0, Pid.PeiType); } catch { }
-            }
-
-            // ── ETS6 "Allgemein": Hardware-Typ / Busspannung ───────────────────
+            string? maskId;
             try
             {
-                byte[] hw = await PropertyRead(0, Pid.HardwareType);
-                info.HardwareType = "$" + Convert.ToHexString(hw);
+                maskId = await DeviceDescriptorRead();
             }
-            catch { }
-            try
+            catch
             {
-                byte v = await PropertyRead<byte>(0, Pid.BusVoltage);
-                info.BusVoltage = $"{v / 10.0:0.0}".Replace('.', ',') + "V";
-            }
-            catch { }
-
-            // ── ETS6 "Sicherheit": KNX Secure Modus + Fehlerzähler ────────────
-            try
-            {
-                byte sec = await PropertyRead<byte>(0, Pid.SecurityMode);
-                info.SecurityMode = sec != 0 ? "Ein" : "Aus";
-            }
-            catch { }
-            try
-            {
-                byte[] counters = await PropertyRead(0, Pid.SecurityFailureCounters);
-                info.SecurityFailureCounters = FormatSecurityCounters(counters);
-            }
-            catch { }
-            try
-            {
-                byte[] last = await PropertyRead(0, Pid.SecurityLastFailure);
-                info.SecurityLastFailure = Convert.ToHexString(last);
-            }
-            catch { }
-
-            // ── Objekt-Landkarte EINMAL lesen (PID_IO_LIST) statt jeden Objekt-Typ einzeln zu scannen ──
-            // Reduziert die Bus-Last massiv (1 Read statt bis zu ~120 Probe-Reads) und vermeidet
-            // dadurch TunnelingAck-Timeouts, die der alte Scan-Ansatz auf dem Bus verursacht hat.
-            Dictionary<byte, int> ioMap = isBcu1
-                ? new Dictionary<byte, int>()
-                : await ReadObjectTypeMapAsync();
-
-            // ── Ladezustände: Adresstabelle / Assoziationstabelle / Applikationsprogramme ──
-            int? addrIdx, assocIdx, appIdx, app2Idx, groupObjIdx;
-
-            if (ManagmentModel == ManagementModels.Bcu2)
-            {
-                // BCU2: Objekt-Indizes sind fix
-                addrIdx = 1; assocIdx = 2; appIdx = 3; app2Idx = 4; groupObjIdx = null;
-            }
-            else
-            {
-                // Property-basiert / System B: zuerst aus der IO-Liste, sonst per Fallback-Scan suchen
-                addrIdx = await FindObjectIndexAsync(ObjType.AddressTable, ioMap);
-                assocIdx = await FindObjectIndexAsync(ObjType.AssocTable, ioMap);
-                appIdx = await FindObjectIndexAsync(ObjType.ApplicationProgram, ioMap);
-                app2Idx = await FindObjectIndexAsync(ObjType.InterfaceProgram, ioMap);
-                groupObjIdx = await FindObjectIndexAsync(ObjType.GroupObjectTable, ioMap);
-            }
-
-            info.AddressTableLoadState = await TryReadLoadStateAsync(addrIdx);
-            info.AssociationTableLoadState = await TryReadLoadStateAsync(assocIdx);
-            info.ObjectTableLoadState = await TryReadLoadStateAsync(groupObjIdx ?? assocIdx);
-
-            info.AppProgramLoadState = await TryReadLoadStateAsync(appIdx);
-
-            if (app2Idx is not null)
-            {
-                info.App2Name = "Schnittstellenprogramm";
-                info.App2LoadState = await TryReadLoadStateAsync(app2Idx);
-                info.App2State = await TryReadRunStateAsync(app2Idx);
-            }
-
-            // ── IP-Konfiguration (nur wenn KNXnet/IP Parameter Object vorhanden) ──
-            int? ipIdx = await FindObjectIndexAsync(ObjType.KnxnetIpParameter, ioMap);
-            if (ipIdx is not null)
-            {
-                try { info.IpName = ConvertRawData<string>(await PropertyRead((uint)ipIdx, Pid.FriendlyName)); } catch { }
-                try
+                // Antwortet das Gerät nicht auf den Deskriptor-Aufruf (typisch für Gira mit
+                // MV-FFFF, das gar nicht antwortet), gilt die Maske aus der knxproj.
+                if (!string.IsNullOrEmpty(ProjectMaskVersion) && TryParseMask(ProjectMaskVersion!, out ushort projectMask))
                 {
-                    byte[] mac = await PropertyRead((uint)ipIdx, Pid.MacAddress);
-                    info.MacAddress = BitConverter.ToString(mac).Replace("-", ":");
+                    MaskVersion = projectMask;
+                    maskId = ProjectMaskVersion!;
                 }
-                catch { }
-                try
+                else
                 {
-                    byte[] ip = await PropertyRead((uint)ipIdx, Pid.CurrentIpAddress);
-                    info.IpAddress = string.Join(".", ip);
+                    return info;
                 }
-                catch { }
-                try
-                {
-                    byte[] mask = await PropertyRead((uint)ipIdx, Pid.CurrentSubnetMask);
-                    info.SubnetMask = string.Join(".", mask);
-                }
-                catch { }
-                try
-                {
-                    byte[] gw = await PropertyRead((uint)ipIdx, Pid.CurrentDefaultGateway);
-                    info.DefaultGateway = string.Join(".", gw);
-                }
-                catch { }
-                try
-                {
-                    byte[] mc = await PropertyRead((uint)ipIdx, Pid.RoutingMulticastAddress);
-                    info.RoutingMulticastAddress = string.Join(".", mc);
-                }
-                catch { }
             }
+
+            info.MaskVersion = MaskVersion ?? 0;
+            info.Descriptor = MaskVersion.HasValue
+                ? new byte[] { (byte)(info.MaskVersion >> 8), (byte)(info.MaskVersion & 0xFF) }
+                : Array.Empty<byte>();
+
+            // Ohne Maske kennt das Gerät keine Ressourcen; dann sind weitere Leseversuche sinnlos
+            // und würden nur die Verbindung belasten.
+            if (!MaskVersion.HasValue || maskId is "MV-FFFF" or "MV-0000")
+                return info;
+
+            MaskResources resources = new MaskResources(maskId);
+            info.MediumType = resources.MediumTypeId;
+
+            await ReadGeneralAsync(info, resources);
+            await ReadApplicationProgramsAsync(info, resources);
+            await ReadGroupCommunicationAsync(info, resources);
+            await ReadSecurityAsync(info);
+            await ReadRfAsync(info, resources);
+            await ReadIpAsync(info);
 
             return info;
         }
 
-        // ── Bekannte Standard Property IDs ──────────────────────────────
-        private static class Pid
+        #region Geräteinfo: Allgemein
+        private async Task ReadGeneralAsync(KnxDeviceInfo info, MaskResources resources)
         {
-            // Device Object (Idx 0) – System-weite Standardproperties
-            public const uint ObjectType = 1;   // PID_OBJECT_TYPE
-            public const uint IoList = 71;  // PID_IO_LIST — Liste aller Objekt-Typen im Gerät
-            public const uint FirmwareRevision = 9;   // 1 Byte
-            public const uint OrderInfo = 15;  // 10 Byte ASCII
-            public const uint PeiType = 16;  // 1 Byte
-            public const uint HardwareType = 29;  // 6 Byte, herstellerspezifisch
-            public const uint BusVoltage = 30;  // 1 Byte, 0,1 V
-            public const uint SecurityMode = 31;  // 1 Byte
-            public const uint SecurityFailureCounters = 32;  // 5+ Byte
-            public const uint SecurityLastFailure = 33;  // 12 Byte
-
-            // Gemeinsame Properties, gültig an mehreren Interface Objects
-            public const uint LoadStateControl = 5;   // 1 Byte
-            public const uint RunStateControl = 6;   // 1 Byte
-
-            // IP Parameter Object
-            public const uint FriendlyName = 76;  // 30 Byte ASCII ("Name" in ETS)
-            public const uint MacAddress = 64;  // 6 Byte
-            public const uint CurrentIpAddress = 57;
-            public const uint CurrentSubnetMask = 58;
-            public const uint CurrentDefaultGateway = 59;
-            public const uint RoutingMulticastAddress = 66;
-        }
-
-        // ── Objekt-Typen (für die Suche per PID_OBJECT_TYPE=1 bzw. PID_IO_LIST) ──
-        private static class ObjType
-        {
-            public const byte AddressTable = 1;
-            public const byte AssocTable = 2;
-            public const byte ApplicationProgram = 3;
-            public const byte InterfaceProgram = 4;   // "Applikationsprogramm 2" in ETS
-            public const byte GroupObjectTable = 9;
-            public const byte KnxnetIpParameter = 11;
-        }
-
-        private async Task<Dictionary<byte, int>> ReadObjectTypeMapAsync()
-        {
-            var map = new Dictionary<byte, int>();
+            // Physikalische Adresse: ETS zeigt die Adresse, unter der das Gerät angesprochen wird.
+            // Manche Geräte (BCU1) liefern im Speicher FF, deshalb gilt die abgefragte Adresse.
+            info.IndividualAddress = _address;
             try
             {
-                byte[] raw = await PropertyRead(0, Pid.IoList, start: 1, count: 12); // max 15 laut KNX-Spec
-                for (int i = 0; i + 1 < raw.Length; i += 2)
+                byte[] raw = await resources.ReadAsync(this, "IndividualAddress");
+                if (raw.Length == 1) info.IndividualAddress = new UnicastAddress(0, 0, raw[0]);
+            }
+            catch { }
+
+            // Hersteller
+            ushort manufacturerId = 0;
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "DeviceManufacturerId");
+                if (!IsErasedWord(raw) && raw.Length > 0)
                 {
-                    ushort objType = (ushort)((raw[i] << 8) | raw[i + 1]);
-                    int objIdx = i / 2;
-                    if (!map.ContainsKey((byte)objType))
-                        map[(byte)objType] = objIdx;
+                    if (raw.Length >= 2)
+                    {
+                        info.ManufacturerId = raw;
+                        manufacturerId = DeviceInfoFormatter.ExtractWordBigEndian(raw, 0);
+                    }
+                    else
+                    {
+                        info.ManufacturerId = raw;
+                        manufacturerId = raw[0];
+                    }
+
+                    if (manufacturerId != 0)
+                        info.ManufacturerName = ResourcenHelper.GetManufacturerName(manufacturerId, ProjectMaster);
                 }
             }
             catch { }
-            return map;
+
+            // Bestellnummer – ETS wertet das Herstellerskript aus knx_master.xml aus
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "DeviceOrderId");
+                if (raw.Length > 0 && !IsErasedWord(raw))
+                {
+                    // Die knxproj führt bereits die fertige Bestellnummer (MDT z. B.
+                    // "BE-02230.02 - R5.3"). Ohne Projekt gilt das Herstellerskript; fehlt es
+                    // zusätzlich (MDT im eingebetteten Master), bleibt die Rohdarstellung.
+                    if (!string.IsNullOrWhiteSpace(ProjectOrderNumber))
+                    {
+                        info.OrderNumber = ProjectOrderNumber;
+                    }
+                    else
+                    {
+                        string? script = manufacturerId != 0
+                            ? ResourcenHelper.GetOrderNumberScript(manufacturerId, ProjectMaster)
+                            : null;
+                        info.OrderNumber = DeviceInfoFormatter.StripOrderNumberRaw(
+                            DeviceInfoFormatter.FormatOrderNumber(raw, script));
+                    }
+                }
+            }
+            catch { }
+
+            // Seriennummer
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "DeviceSerialNumber");
+                if (raw.Length > 0 && !IsErasedWord(raw))
+                {
+                    info.SerialNumber = raw;
+                    info.SerialNumberText = DeviceInfoFormatter.FormatSerialNumber(raw);
+                    if (raw.Length == 6) info.SerialNumberDisplay = DeviceInfoFormatter.ExtractWordBigEndian(raw, 0);
+                }
+            }
+            catch { }
+
+            // Domänenadresse (nur RF)
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "DomainAddress");
+                if (raw.Length > 0)
+                {
+                    info.DomainAddress = raw;
+                    info.DomainAddressText = DeviceInfoFormatter.FormatSerialNumber(raw);
+                }
+            }
+            catch { }
+
+            // Hardware-Typ
+            try
+            {
+                // HardwareConfig1 ist ein anderes Feld (1 Byte) und darf nicht als HardwareType dienen.
+                byte[] raw = await resources.ReadAsync(this, "HardwareType");
+                if (raw.Length > 0 && !IsErasedWord(raw))
+                {
+                    info.HardwareType = DeviceInfoFormatter.FormatRawData(raw);
+                    info.HardwareTypeText = info.HardwareType;
+                }
+            }
+            catch { }
+
+            // Firmware-Version
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "FirmwareVersion");
+                if (raw.Length >= 2 && !IsErasedWord(raw))
+                {
+                    info.FirmwareVersionRaw = DeviceInfoFormatter.ExtractWordBigEndian(raw, 0);
+                    info.FirmwareVersion = DeviceInfoFormatter.FormatFirmwareVersion(info.FirmwareVersionRaw);
+                }
+            }
+            catch { }
+
+            // Herstellerdaten
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "ManufacturerData");
+                if (raw.Length > 0 && !IsErasedWord(raw))
+                {
+                    info.ManufacturerData = raw;
+                    info.ManufacturerDataText = DeviceInfoFormatter.FormatRawData(raw);
+                }
+            }
+            catch { }
+
+            // Busspannung
+            try
+            {
+                DeviceResource resource = resources.Get("DeviceBusVoltage");
+                byte[] raw = Array.Empty<byte>();
+                if (resource.AddressSpace == AddressSpace.Adc)
+                    raw = await AdcRead(resource.AdcChannel, AdcSampleCount);
+                else if (resource.AddressSpace != AddressSpace.None)
+                    raw = await ResourceRead("DeviceBusVoltage");
+
+                string? voltage = DeviceInfoFormatter.FormatBusVoltage(raw, resource.Flavour, resource.Length);
+                if (!string.IsNullOrEmpty(voltage)) info.BusVoltage = voltage;
+            }
+            catch { }
+
+            // Programmiermodus
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "ProgrammingMode");
+                if (raw.Length > 0)
+                {
+                    info.ProgrammingMode = (raw[0] & 0x01) != 0;
+                    info.ProgrammingModeText = DeviceInfoFormatter.FormatProgrammingMode(info.ProgrammingMode);
+                }
+            }
+            catch { }
+
+            // Ausführungsfehler
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "RunError");
+                if (raw.Length > 0)
+                {
+                    info.RunError = raw[0];
+                    info.RunErrorText = DeviceInfoFormatter.FormatRunError(raw[0]);
+                }
+            }
+            catch { }
+
+            // Hardware-PEI-Typ
+            try
+            {
+                DeviceResource resource = resources.Get("DevicePeiType");
+                byte[] raw = Array.Empty<byte>();
+                if (resource.AddressSpace == AddressSpace.Adc)
+                    raw = await AdcRead(resource.AdcChannel, AdcSampleCount);
+                else if (resource.AddressSpace != AddressSpace.None)
+                    raw = await ResourceRead("DevicePeiType");
+
+                byte? peiType = DeviceInfoFormatter.FormatPeiTypeRaw(raw, resource.Flavour, resource.Length);
+                if (peiType.HasValue)
+                {
+                    info.PeiType = peiType.Value;
+                    info.PeiTypeLabel = DeviceInfoFormatter.FormatPeiType(peiType.Value);
+                }
+            }
+            catch { }
+
+            // RF-Gerätemodus
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "RfDeviceMode");
+                if (raw.Length > 0)
+                {
+                    info.RfDeviceModeRaw = raw[0];
+                    info.RfDeviceMode = DeviceInfoFormatter.FormatRfDeviceMode(raw[0]);
+                }
+            }
+            catch { }
+
+            // Re-Konfiguration (bei RF identisch mit der Retransmitter-Eigenschaft)
+            try
+            {
+                DeviceResource resource = resources.Get("ReConfig");
+                if (resource.AddressSpace != AddressSpace.None)
+                {
+                    byte[] raw = await ResourceRead("ReConfig");
+                    if (raw.Length > 0)
+                    {
+                        info.ReConfig = DeviceInfoFormatter.FormatReConfig(raw[0], resource.Flavour);
+                        if (resources.MediumTypeId == "MT-2")
+                        {
+                            info.RfRetransmitterRaw = raw[0];
+                            info.RfRetransmitter = DeviceInfoFormatter.FormatRfRetransmitter(raw[0]);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // Maximale APDU-Länge – in den ETS6-Referenzberichten nicht enthalten
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "MaxApduLength");
+                if (raw.Length >= 2) info.MaxApduLength = DeviceInfoFormatter.ExtractWordBigEndian(raw, 0);
+            }
+            catch { }
+        }
+        #endregion
+
+        #region Geräteinfo: Applikationsprogramme
+        /// <summary>
+        /// Liest einen Lade-/Ausführungszustand. Masken, die den Wert nur im Speicher ablegen
+        /// (MV-0700/0701/0705/5705), liefern ihn nicht immer: Geräte ohne Speicherzugriff
+        /// antworten auf <c>A_MemoryRead</c> mit Anzahl 0. Für diese Fälle wird die Property
+        /// <c>PID_LOAD_STATE_CONTROL</c> der zugehörigen Interface-Objekte befragt, die den
+        /// gleichen Zustand führt (bei 1.1.3 nachweislich <c>3/5</c> = <c>01</c>).
+        /// </summary>
+        private async Task<byte[]> ReadStatusWithFallback(MaskResources resources, string resourceId,
+                                                          params (uint ObjectIndex, uint PropertyId)[] fallbacks)
+        {
+            DeviceResource resource = resources.Get(resourceId);
+            if (resource.AddressSpace == AddressSpace.None) return Array.Empty<byte>();
+
+            byte[] raw;
+            try
+            {
+                raw = await resources.ReadAsync(this, resourceId);
+            }
+            catch
+            {
+                raw = Array.Empty<byte>();
+            }
+
+            if (raw.Length > 0) return raw;
+
+            // Die Maske selbst nennt Objekt/Property – dieser Weg hat Vorrang.
+            if (resource.AddressSpace is AddressSpace.SystemProperty or AddressSpace.Property)
+                return raw;
+
+            foreach ((uint objectIndex, uint propertyId) in fallbacks)
+            {
+                try
+                {
+                    byte[] probe = await PropertyReadSafeAsync(objectIndex, propertyId, 1);
+                    if (probe.Length > 0 && !IsErasedWord(probe)) return probe;
+                }
+                catch { }
+            }
+
+            return Array.Empty<byte>();
+        }
+
+        private async Task ReadApplicationProgramsAsync(KnxDeviceInfo info, MaskResources resources)
+        {
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "ApplicationId");
+                if (raw.Length > 0 && !IsErasedWord(raw))
+                {
+                    info.AppProgramName = FormatApplicationId(raw, info.ManufacturerName,
+                        out ushort manuId, out ushort appNo, out byte appVersion);
+                    info.ApplicationManufacturerId = manuId;
+                    info.ApplicationNumber = appNo;
+                    info.AppVersion = appVersion;
+                    info.DeviceType = appNo;
+                    info.ApplicationIdText = BitConverter.ToString(raw).Replace("-", "");
+                }
+            }
+            catch { }
+
+            try
+            {
+                byte[] raw = await ReadStatusWithFallback(resources, "ApplicationLoadStatus", (3, 5), (4, 5), (7, 5));
+                if (raw.Length > 0)
+                {
+                    info.LoadState = raw[0];
+                    info.AppProgramLoadState = DeviceInfoFormatter.FormatLoadState(raw[0]);
+                }
+            }
+            catch { }
+
+            try
+            {
+                byte[] raw = await ReadStatusWithFallback(resources, "ApplicationRunStatus", (3, 6), (4, 6), (7, 6));
+                if (raw.Length > 0)
+                {
+                    info.RunState = raw[0];
+                    info.AppProgramRunState = DeviceInfoFormatter.FormatRunState(raw[0]);
+                }
+            }
+            catch { }
+
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "ApplicationPeiType");
+                if (raw.Length > 0)
+                {
+                    info.ApplicationPeiType = raw[0];
+                    info.ApplicationPeiTypeLabel = DeviceInfoFormatter.FormatPeiType(raw[0]);
+                }
+            }
+            catch { }
+
+            // Applikationsprogramm 2 (Schnittstellenprogramm)
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "PeiprogId");
+                if (raw.Length > 0 && !IsErasedWord(raw))
+                {
+                    info.App2Name = FormatApplicationId(raw, info.ManufacturerName, out _, out _, out _);
+                    info.PeiprogIdText = BitConverter.ToString(raw).Replace("-", "");
+                }
+            }
+            catch { }
+
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "PeiprogLoadStatus");
+                if (raw.Length > 0)
+                {
+                    info.App2LoadStateRaw = raw[0];
+                    info.App2LoadState = DeviceInfoFormatter.FormatLoadState(raw[0]);
+                }
+            }
+            catch { }
+
+            try
+            {
+                byte[] raw = await resources.ReadAsync(this, "PeiprogRunStatus");
+                if (raw.Length > 0)
+                {
+                    info.App2RunStateRaw = raw[0];
+                    info.App2State = DeviceInfoFormatter.FormatRunState(raw[0]);
+                }
+            }
+            catch { }
+        }
+
+        private string? FormatApplicationId(byte[] raw, string? manufacturerName,
+                                            out ushort manufacturerId, out ushort applicationNumber, out byte applicationVersion)
+        {
+            if (!DeviceInfoFormatter.ParseApplicationId(raw, out manufacturerId, out applicationNumber, out applicationVersion))
+                return DeviceInfoFormatter.FormatRawData(raw);
+
+            if (string.IsNullOrEmpty(manufacturerName))
+                manufacturerName = ResourcenHelper.GetManufacturerName(manufacturerId);
+
+            string? programName = null;
+            Func<ushort, ushort, byte, string?>? lookup = ProjectLookup;
+            if (lookup != null)
+            {
+                try { programName = lookup(manufacturerId, applicationNumber, applicationVersion); }
+                catch { }
+            }
+
+            return DeviceInfoFormatter.FormatApplicationId(raw, manufacturerName, programName);
+        }
+        #endregion
+
+        #region Geräteinfo: Gruppenkommunikation
+        private async Task ReadGroupCommunicationAsync(KnxDeviceInfo info, MaskResources resources)
+        {
+            try
+            {
+                byte[] raw = await ReadStatusWithFallback(resources, "GroupAddressTableLoadStatus", (1, 5));
+                if (raw.Length > 0) info.AddressTableLoadState = DeviceInfoFormatter.FormatLoadState(raw[0]);
+            }
+            catch { }
+
+            try
+            {
+                byte[] raw = await ReadStatusWithFallback(resources, "GroupAssociationTableLoadStatus", (2, 5));
+                if (raw.Length > 0) info.AssociationTableLoadState = DeviceInfoFormatter.FormatLoadState(raw[0]);
+            }
+            catch { }
+
+            // Die Objekttabelle gibt es nicht in jeder Maske (z.B. BIM M112) – dann bleibt die Zeile leer.
+            try
+            {
+                byte[] raw = await ReadStatusWithFallback(resources, "GroupObjectTableLoadStatus", (0, 5));
+                if (raw.Length > 0) info.ObjectTableLoadState = DeviceInfoFormatter.FormatLoadState(raw[0]);
+            }
+            catch { }
+        }
+        #endregion
+
+        #region Geräteinfo: Sicherheit
+        private async Task ReadSecurityAsync(KnxDeviceInfo info)
+        {
+            int? securityObject = await FindObjectIndexAsync(ObjType.Security);
+            if (securityObject == null) return;
+            uint objIdx = (uint)securityObject.Value;
+
+            try
+            {
+                FunctionPropertyStateResponse response = await InvokeFunctionProperty(objIdx, PropId.SecurityMode, new byte[2]);
+                if (response.Data != null && response.Data.Length >= 2)
+                    info.SecurityMode = DeviceInfoFormatter.FormatSecurityMode(response.Data[1]);
+            }
+            catch { }
+
+            try
+            {
+                FunctionPropertyStateResponse response = await InvokeFunctionProperty(objIdx, PropId.SecurityFailureCounters, new byte[3]);
+                if (response.Data != null)
+                    info.SecurityFailureCounters = DeviceInfoFormatter.FormatSecurityCounters(response.Data);
+            }
+            catch { }
+
+            try
+            {
+                FunctionPropertyStateResponse response = await InvokeFunctionProperty(objIdx, PropId.SecurityFailureCounters, new byte[] { 0, 1, 0 });
+                if (response.Data != null)
+                    info.SecurityLastFailure = DeviceInfoFormatter.FormatLastSecurityFailure(response.Data);
+            }
+            catch { }
+        }
+        #endregion
+
+        #region Geräteinfo: RF
+        private async Task ReadRfAsync(KnxDeviceInfo info, MaskResources resources)
+        {
+            if (resources.MediumTypeId != "MT-2") return;
+
+            // RfDeviceMode am RF-Medienobjekt, falls die Maske es nicht über ReConfig abdeckt
+            if (string.IsNullOrEmpty(info.RfDeviceMode))
+            {
+                try
+                {
+                    byte[] raw = await resources.ReadAsync(this, "RfDeviceMode");
+                    if (raw.Length > 0)
+                    {
+                        info.RfDeviceModeRaw = raw[0];
+                        info.RfDeviceMode = DeviceInfoFormatter.FormatRfDeviceMode(raw[0]);
+                    }
+                }
+                catch { }
+            }
+        }
+        #endregion
+
+        #region Geräteinfo: IP
+        private async Task ReadIpAsync(KnxDeviceInfo info)
+        {
+            int? ipObject = await FindObjectIndexAsync(ObjType.KnxnetIpParameter);
+            if (ipObject == null) return;
+            uint objIdx = (uint)ipObject.Value;
+
+            try
+            {
+                byte[] raw = await PropertyReadSafeAsync(objIdx, PropId.FriendlyName, 30);
+                if (raw.Length > 0) info.IpName = DeviceInfoFormatter.FormatFriendlyName(raw);
+            }
+            catch { }
+
+            try
+            {
+                byte[] raw = await PropertyReadSafeAsync(objIdx, PropId.MacAddress, 6);
+                if (raw.Length > 0) info.MacAddress = DeviceInfoFormatter.FormatMacAddress(raw);
+            }
+            catch { }
+
+            try
+            {
+                byte[] raw = await PropertyReadSafeAsync(objIdx, PropId.CurrentIpAddress, 4);
+                if (raw.Length > 0) info.IpAddress = DeviceInfoFormatter.FormatIpAddress(raw);
+            }
+            catch { }
+
+            try
+            {
+                byte[] raw = await PropertyReadSafeAsync(objIdx, PropId.CurrentSubnetMask, 4);
+                if (raw.Length > 0) info.SubnetMask = DeviceInfoFormatter.FormatIpAddress(raw);
+            }
+            catch { }
+
+            try
+            {
+                byte[] raw = await PropertyReadSafeAsync(objIdx, PropId.CurrentDefaultGateway, 4);
+                if (raw.Length > 0) info.DefaultGateway = DeviceInfoFormatter.FormatIpAddress(raw);
+            }
+            catch { }
+
+            try
+            {
+                byte[] raw = await PropertyReadSafeAsync(objIdx, PropId.RoutingMulticastAddress, 4);
+                if (raw.Length > 0) info.RoutingMulticastAddress = DeviceInfoFormatter.FormatIpAddress(raw);
+            }
+            catch { }
+
+            // Zusätzliche Adressen: Eigenschaft 53 ist ein Array; ein Telegramm fasst maximal
+            // (APDU - 4) Elemente, daher wird blockweise gelesen.
+            try
+            {
+                int count = await ReadElementCountAsync(objIdx, PropId.AdditionalIndividualAddresses, 0);
+                int perRequest = MaxFrameLength - 4;
+                if (perRequest < 1) perRequest = 1;
+                if (perRequest > 6) perRequest = 6;
+
+                List<ushort> addresses = new List<ushort>();
+                for (int start = 1; start <= count; start += perRequest)
+                {
+                    uint readCount = (uint)Math.Min(perRequest, count - start + 1);
+                    byte[] raw = await PropertyRead(objIdx, PropId.AdditionalIndividualAddresses, (uint)start, readCount);
+                    for (int i = 0; i + 1 < raw.Length; i += 2)
+                        addresses.Add(DeviceInfoFormatter.ExtractWordBigEndian(raw, i));
+                }
+                if (addresses.Count > 0) info.AdditionalAddresses = DeviceInfoFormatter.FormatAdditionalAddresses(addresses);
+            }
+            catch { }
+        }
+
+        private async Task<int> ReadElementCountAsync(uint objIdx, uint propId, int fallback)
+        {
+            string key = objIdx + ":" + propId;
+            if (_elementCounts.TryGetValue(key, out int known)) return known;
+
+            int result = fallback;
+            try
+            {
+                PropertyDescriptionResponse description = await PropertyDescriptionRead(objIdx, propId);
+                if (description.MaxNumberOfElements > 0) result = (int)description.MaxNumberOfElements;
+                else if (description.DataType == PropertyDataTypes.Control) result = 1;
+            }
+            catch { }
+
+            _elementCounts[key] = result;
+            return result;
+        }
+        #endregion
+
+        #region Geräteinfo: Hilfen
+
+        /// <summary>
+        /// Zuordnung von Applikationsprogrammen (Hersteller, Applikationsnummer, Version) auf den
+        /// Anzeigenamen. Die Programmdaten liegen nicht im Gerät, sondern in der KNX-Projektdatei;
+        /// deshalb setzt die Anwendung diese Funktion, sobald ein Projekt geladen ist.
+        /// </summary>
+        public Func<ushort, ushort, byte, string?>? ProjectLookup { get; set; }
+
+        /// <summary>
+        /// Das <c>knx_master.xml</c> aus der geladenen knxproj. Es enthält die aktuellen
+        /// Herstellernamen und Bestellnummernskripte; ohne Projekt wird das eingebettete
+        /// Asset verwendet.
+        /// </summary>
+        public System.Xml.Linq.XDocument? ProjectMaster { get; set; }
+
+        /// <summary>
+        /// Maskenversion aus der knxproj (z. B. <c>MV-0011</c>), ermittelt über das Produkt des
+        /// Geräts. Geräte ohne eigene Maskenabfrage antworten auf <c>DeviceDescriptorRead</c> mit
+        /// <c>MV-FFFF</c>; in diesem Fall übernimmt die Projektangabe, die ETS ebenfalls verwendet.
+        /// </summary>
+        public string? ProjectMaskVersion { get; set; }
+
+        /// <summary>
+        /// Bestellnummer aus der knxproj (<c>Hardware.xml</c>/<c>Product/@OrderNumber</c>). Sie ist
+        /// dort bereits in der ETS-Schreibweise hinterlegt und ersetzt die Auswertung des
+        /// Herstellerskripts, wenn dessen Ergebnis unvollständig ist.
+        /// </summary>
+        public string? ProjectOrderNumber { get; set; }
+
+        /// <summary>Zugriff auf die Ressourcen einer Maske ohne wiederholtes Parsen des KNX-Masters.</summary>
+        private sealed class MaskResources
+        {
+            private readonly string _maskId;
+            private readonly Dictionary<string, DeviceResource> _cache = new Dictionary<string, DeviceResource>();
+
+            public MaskResources(string maskId)
+            {
+                _maskId = maskId;
+                MediumTypeId = ResourcenHelper.GetMediumTypeRefId(maskId);
+            }
+
+            public string? MediumTypeId { get; }
+
+            public DeviceResource Get(string resourceId)
+            {
+                if (_cache.TryGetValue(resourceId, out DeviceResource? known)) return known;
+
+                DeviceResource resource;
+                try
+                {
+                    resource = ResourcenHelper.GetDeviceResource(resourceId, _maskId);
+                }
+                catch
+                {
+                    resource = new DeviceResource { Name = resourceId, AddressSpace = AddressSpace.None };
+                }
+
+                _cache[resourceId] = resource;
+                return resource;
+            }
+
+            /// <summary>Liest eine Ressource; liefert ein leeres Array, wenn die Maske sie nicht kennt.</summary>
+            public async Task<byte[]> ReadAsync(BusDevice device, string resourceId)
+            {
+                if (Get(resourceId).AddressSpace == AddressSpace.None) return Array.Empty<byte>();
+                byte[]? data = await device.ResourceReadBytes(resourceId);
+                return data ?? Array.Empty<byte>();
+            }
+        }
+
+        /// <summary>Standard-Property-IDs der KNX-Objekte (knx_master.xml, InterfaceObjectProperties).</summary>
+        private static class PropId
+        {
+            public const uint ObjectType = 1;
+            public const uint SecurityMode = 51;
+            public const uint AdditionalIndividualAddresses = 53;
+            public const uint SecurityFailureCounters = 55;
+            public const uint CurrentIpAddress = 57;
+            public const uint CurrentSubnetMask = 58;
+            public const uint CurrentDefaultGateway = 59;
+            public const uint MacAddress = 64;
+            public const uint RoutingMulticastAddress = 66;
+            public const uint IoList = 71;
+            public const uint FriendlyName = 76;
+        }
+
+        /// <summary>Interface-Object-Typen (knx_master.xml, InterfaceObjectTypes).</summary>
+        private static class ObjType
+        {
+            public const byte KnxnetIpParameter = 11;
+            public const byte Security = 17;
+            public const byte RfMedium = 19;
         }
 
         /// <summary>
-        /// Ermittelt den Objekt-Index eines Interface Objects. Nutzt zuerst die per
-        /// <see cref="ReadObjectTypeMapAsync"/> gelesene IO-Liste (ein Bus-Request für alle Typen);
-        /// nur wenn diese nicht verfügbar ist (Cache leer bzw. Typ fehlt), wird als Fallback
-        /// über PID_OBJECT_TYPE (PID 1) mit kurzem Timeout gescannt, um die Bus-Last gering zu halten.
+        /// Ermittelt den Objekt-Index eines Interface Objects. Bevorzugt die IO-Liste (ein Request für
+        /// alle Typen) und fällt nur bei Lücken auf einen kurzen Scan über PID_OBJECT_TYPE zurück.
         /// </summary>
-        private async Task<int?> FindObjectIndexAsync(byte objectType, Dictionary<byte, int>? ioListCache = null, int maxScan = 12)
+        private async Task<int?> FindObjectIndexAsync(byte objectType)
         {
-            if (ioListCache is not null && ioListCache.TryGetValue(objectType, out int cachedIdx))
-                return cachedIdx;
-
-            int originalTimeout = timeoutForData;
-            SetTimeout(500); // kurze Probe-Reads statt voller 3000ms Timeout pro Fehlversuch
             try
             {
-                for (int idx = 0; idx < maxScan; idx++)
+                byte[] raw = await PropertyRead(0, PropId.IoList, start: 1, count: 12);
+                for (int i = 0; i + 1 < raw.Length; i += 2)
+                {
+                    if ((byte)((raw[i] << 8) | raw[i + 1]) == objectType)
+                        return i / 2;
+                }
+            }
+            catch { }
+
+            int originalTimeout = timeoutForData;
+            SetTimeout(500);
+            try
+            {
+                for (int idx = 0; idx < 12; idx++)
                 {
                     try
                     {
-                        byte type = await PropertyRead<byte>((uint)idx, Pid.ObjectType);
+                        byte type = await PropertyRead<byte>((uint)idx, PropId.ObjectType);
                         if (type == objectType) return idx;
                     }
-                    catch
-                    {
-                        // Objekt existiert an diesem Index nicht – weiter suchen
-                    }
+                    catch { }
                 }
             }
             finally
@@ -1225,76 +1855,7 @@ namespace Kaenx.Konnect.Classes
             }
             return null;
         }
-
-        private static string LoadStateToString(byte b) => b switch
-        {
-            0 => "Entladen",
-            1 => "Geladen",
-            2 => "Wird geladen",
-            3 => "Fehler",
-            4 => "Wird entladen",
-            5 => "Ladevorgang abschließen",
-            _ => $"Unbekannt (${b:X2})"
-        };
-
-        private static string RunStateToString(byte b) => b switch
-        {
-            0 => "Gestoppt",
-            1 => "Aktiv",
-            2 => "Bereit",
-            3 => "Beendet",
-            4 => "Startet",
-            5 => "Wird beendet",
-            _ => $"Unbekannt (${b:X2})"
-        };
-
-        /// <summary>
-        /// Formatiert PID_SECURITY_FAILURE_COUNTERS wie ETS6:
-        /// "Sequenznummer / Kryptographische Fehler erkannt / Zähler für Zugriffs- oder Rollenfehler".
-        /// GIRA liefert 10 Byte: [4 Byte Prefix][Seq 2 BE][Crypto 2 BE][Access 2 BE];
-        /// Fallback für 5 Byte: Seq 2 BE + Crypto 2 BE + Access 1.
-        /// </summary>
-        private static string FormatSecurityCounters(byte[] data)
-        {
-            if (data == null || data.Length == 0) return string.Empty;
-
-            int n = data.Length;
-            int seq, crypto, access;
-            if (n >= 6)
-            {
-                seq = (data[n - 6] << 8) | data[n - 5];
-                crypto = (data[n - 4] << 8) | data[n - 3];
-                access = (data[n - 2] << 8) | data[n - 1];
-            }
-            else if (n >= 5)
-            {
-                seq = (data[0] << 8) | data[1];
-                crypto = (data[2] << 8) | data[3];
-                access = data[4];
-            }
-            else
-            {
-                return Convert.ToHexString(data);
-            }
-
-            return $"Sequenznummer: {seq}\n" +
-                   $"Kryptographische Fehler erkannt: {crypto}\n" +
-                   $"Zähler für Zugriffs- oder Rollenfehler: {access}";
-        }
-
-        private async Task<string?> TryReadLoadStateAsync(int? objIdx)
-        {
-            if (objIdx is null) return null;
-            try { return LoadStateToString(await PropertyRead<byte>((uint)objIdx, Pid.LoadStateControl)); }
-            catch { return null; }
-        }
-
-        private async Task<string?> TryReadRunStateAsync(int? objIdx)
-        {
-            if (objIdx is null) return null;
-            try { return RunStateToString(await PropertyRead<byte>((uint)objIdx, Pid.RunStateControl)); }
-            catch { return null; }
-        }
+        #endregion
 
         public T ConvertRawData<T>(byte[] data)
         {

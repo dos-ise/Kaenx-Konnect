@@ -113,8 +113,8 @@ namespace Kaenx.Konnect.Classes
             await device.Connect(onlyConnect: true);  // ← true!
             try
             {
-                byte[] data = await device.MemoryRead(0x0060, 1);
-                return (data[0] & 0x01) != 0;
+                byte[] data = await ReadProgrammingModeBytes(device);
+                return data.Length > 0 && (data[0] & 0x01) != 0;
             }
             finally
             {
@@ -128,11 +128,12 @@ namespace Kaenx.Konnect.Classes
             await device.Connect(onlyConnect: true);  // ← true!
             try
             {
-                byte[] current = await device.MemoryRead(0x0060, 1);
+                byte[] current = await ReadProgrammingModeBytes(device);
+                byte currentValue = current.Length > 0 ? current[0] : (byte)0x00;
                 byte newValue = enable
-                    ? (byte)(current[0] | 0x01)
-                    : (byte)(current[0] & 0xFE);
-                await device.MemoryWrite(0x0060, new byte[] { newValue });
+                    ? (byte)(currentValue | 0x01)
+                    : (byte)(currentValue & 0xFE);
+                await device.ResourceWrite("ProgrammingMode", new byte[] { newValue });
             }
             finally
             {
@@ -146,17 +147,39 @@ namespace Kaenx.Konnect.Classes
             await device.Connect(onlyConnect: true);  // ← true!
             try
             {
-                byte[] current = await device.MemoryRead(0x0060, 1);
-                bool isActive = (current[0] & 0x01) != 0;
+                byte[] current = await ReadProgrammingModeBytes(device);
+                byte currentValue = current.Length > 0 ? current[0] : (byte)0x00;
+                bool isActive = (currentValue & 0x01) != 0;
                 byte newValue = isActive
-                    ? (byte)(current[0] & 0xFE)
-                    : (byte)(current[0] | 0x01);
-                await device.MemoryWrite(0x0060, new byte[] { newValue });
+                    ? (byte)(currentValue & 0xFE)
+                    : (byte)(currentValue | 0x01);
+                await device.ResourceWrite("ProgrammingMode", new byte[] { newValue });
                 return !isActive;
             }
             finally
             {
                 await device.Disconnect();
+            }
+        }
+
+        /// <summary>
+        /// Liest den Programmiermodus als Rohbytes. Geräte, die eine Ressource nicht beantworten,
+        /// liefern ein leeres Array statt einer Exception – der Aufrufer entscheidet über den
+        /// Ersatzwert, damit das Umschalten nicht mit einer Index-Exception abbricht.
+        /// </summary>
+        private static async Task<byte[]> ReadProgrammingModeBytes(BusDevice device)
+        {
+            try
+            {
+                return await device.ResourceReadBytes("ProgrammingMode");
+            }
+            catch (Exceptions.NotSupportedException)
+            {
+                return Array.Empty<byte>();
+            }
+            catch (TimeoutException)
+            {
+                return Array.Empty<byte>();
             }
         }
 

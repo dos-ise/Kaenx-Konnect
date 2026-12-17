@@ -12,47 +12,103 @@ namespace Kaenx.Konnect.Classes.Helper
 {
     public class ResourcenHelper
     {
+        /// <summary>
+        /// Anzahl der Einträge mit diesem Namen im Maskenprofil. Mehr als 1 bedeutet, dass die
+        /// Ressource mehrdeutig ist (z.B. <c>ApplicationId</c> bei BCU1: 4 Byte ab 260 überlappend mit
+        /// <c>DeviceManufacturerId</c> 1 Byte ab 260 über <c>StartAddress</c>, oder mehrere
+        /// <c>LoadControl</c>-Einträge ab 260).
+        /// </summary>
+        public static int GetResourceCount(string resourceId, string maskId)
+        {
+            XDocument master = GetKnxMaster();
+            XElement? mask = FindMask(master, maskId);
+            if (mask == null) return 0;
+            XNamespace ns = master.Root!.Name.Namespace;
+            return mask.Descendants(ns + "Resource").Count(r => r.Attribute("Name")?.Value == resourceId);
+        }
+
+        /// <summary>
+        /// Liest die Ressourcen-Definition aus knx_master.xml. Bevorzugt den nicht-legacy
+        /// HawkConfigurationData-Block (LegacyVersion == null) und meldet <see cref="AddressSpace.None"/>,
+        /// wenn das Maskenprofil die Ressource nicht kennt, statt eine Exception zu werfen.
+        /// </summary>
         public static DeviceResource GetDeviceResource(string resourceId, string maskId)
         {
             XDocument master = GetKnxMaster();
             if (master.Root == null)
                 throw new Exception("Cant create Master");
-            XElement mask = master.Descendants(XName.Get("MaskVersion", master.Root.Name.NamespaceName)).Single(mv => mv.Attribute("Id")?.Value == maskId);
+            XNamespace ns = master.Root.Name.Namespace;
+
+            XElement? mask = FindMask(master, maskId);
+            if (mask == null)
+                throw new Exception($"MaskVersion {maskId} nicht im KNX-Master gefunden");
+
             XElement? prop = null;
-            try
+            foreach (XElement hawk in mask.Elements(ns + "HawkConfigurationData"))
             {
-                prop = mask.Descendants(XName.Get("Resource", master.Root.Name.NamespaceName)).First(mv => mv.Attribute("Name")?.Value == resourceId);
-                if (prop == null)
-                    throw new Exception("Resource not found");
-            }
-            catch
-            {
-                throw new Exception("Device does not support this Property");
+                bool legacy = hawk.Attribute("LegacyVersion") != null;
+                prop = hawk.Descendants(ns + "Resource")
+                           .FirstOrDefault(r => r.Attribute("Name")?.Value == resourceId);
+                if (prop != null && !legacy)
+                    break;
             }
 
-            XElement? loc = prop.Element(XName.Get("Location", master.Root.Name.NamespaceName));
+            if (prop == null)
+                return new DeviceResource { Name = resourceId, AddressSpace = AddressSpace.None };
+
+            XElement? loc = prop.Element(ns + "Location");
             if (loc == null)
-                throw new Exception("Location not found");
-            int length = int.Parse(prop.Element(XName.Get("ResourceType", master.Root.Name.NamespaceName))?.Attribute("Length")?.Value ?? "0");
+                return new DeviceResource { Name = resourceId, AddressSpace = AddressSpace.None };
+
+            XElement? resType = prop.Element(ns + "ResourceType");
+            int length = int.Parse(resType?.Attribute("Length")?.Value ?? "0");
+
+            DeviceResource device = new DeviceResource
+            {
+                Name = resourceId,
+                Length = length,
+                Flavour = resType?.Attribute("Flavour")?.Value,
+                ResourceType = resType?.Attribute("Type")?.Value
+            };
 
             switch (loc.Attribute("AddressSpace")?.Value)
             {
+                case "None":
+                    device.AddressSpace = AddressSpace.None;
+                    return device;
+
                 case "SystemProperty":
+                case "RelativeMemory":
                 {
-                    DeviceResource device = new DeviceResource();
-                    device.AddressSpace = AddressSpace.SystemProperty;
+                    // RelativeMemory liegt ebenfalls auf einer Eigenschaft (PtrResource),
+                    // deren Wert die relative Speicheradresse enthält.
+                    device.AddressSpace = loc.Attribute("AddressSpace")?.Value == "SystemProperty"
+                        ? AddressSpace.SystemProperty
+                        : AddressSpace.RelativeMemoy;
                     device.InterfaceObjectRef = uint.Parse(loc.Attribute("InterfaceObjectRef")?.Value ?? throw new Exception("InterfaceObjectRef not found"));
                     device.PropertyID = uint.Parse(loc.Attribute("PropertyID")?.Value ?? throw new Exception("PropertyID not found"));
-                    device.Length = length;
+                    return device;
+                }
+
+                case "Property":
+                {
+                    device.AddressSpace = AddressSpace.Property;
+                    device.InterfaceObjectRef = uint.Parse(loc.Attribute("InterfaceObjectRef")?.Value ?? throw new Exception("InterfaceObjectRef not found"));
+                    device.PropertyID = uint.Parse(loc.Attribute("PropertyID")?.Value ?? throw new Exception("PropertyID not found"));
                     return device;
                 }
 
                 case "StandardMemory":
                 {
-                    DeviceResource device = new DeviceResource();
                     device.AddressSpace = AddressSpace.StandardMemory;
                     device.Address = uint.Parse(loc.Attribute("StartAddress")?.Value ?? throw new Exception("StartAddress not found"));
-                    device.Length = length;
+                    return device;
+                }
+
+                case "ADC":
+                {
+                    device.AddressSpace = AddressSpace.Adc;
+                    device.AdcChannel = uint.Parse(loc.Attribute("StartAddress")?.Value ?? throw new Exception("StartAddress not found"));
                     return device;
                 }
 
@@ -62,31 +118,131 @@ namespace Kaenx.Konnect.Classes.Helper
                         throw new Exception("Pointer Resource not found");
                     return GetDeviceResource(newProp, maskId);
 
-                case "RelativeMemory":
-                {
-                    DeviceResource device = new DeviceResource();
-                    device.AddressSpace = AddressSpace.SystemProperty;
-                    device.InterfaceObjectRef = uint.Parse(loc.Attribute("InterfaceObjectRef")?.Value ?? throw new Exception("InterfaceObjectRef not found"));
-                    device.PropertyID = uint.Parse(loc.Attribute("PropertyID")?.Value ?? throw new Exception("PropertyID not found"));
-                    device.Length = length;
-                    return device;
-                }
-
                 default:
-                    throw new Exception("AddressSpace not found or unknown");
+                    return new DeviceResource { Name = resourceId, AddressSpace = AddressSpace.None };
             }
         }
 
+        /// <summary>ManagementModel der Maske (Bcu1, SystemB, BimM112, ...).</summary>
+        public static string? GetManagementModel(string maskId)
+        {
+            return FindMask(GetKnxMaster(), maskId)?.Attribute("ManagementModel")?.Value;
+        }
+
+        /// <summary>MediumTypeRefId der Maske (MT-0 = TP, MT-1 = PL, MT-2 = RF, MT-5 = IP, MT-6 = IoT).</summary>
+        public static string? GetMediumTypeRefId(string maskId)
+        {
+            return FindMask(GetKnxMaster(), maskId)?.Attribute("MediumTypeRefId")?.Value;
+        }
+
+        /// <summary>Maskenversion als Dezimalzahl, wie sie im Maskenprofil hinterlegt ist.</summary>
+        public static ushort? GetMaskVersionId(string maskId)
+        {
+            string? v = FindMask(GetKnxMaster(), maskId)?.Attribute("MaskVersion")?.Value;
+            return v != null && ushort.TryParse(v, out ushort parsed) ? parsed : null;
+        }
+
+        /// <summary>Alle im Maskenprofil definierten Ressourcen-Namen.</summary>
+        public static IEnumerable<string> GetResourceNames(string maskId)
+        {
+            XDocument master = GetKnxMaster();
+            XElement? mask = FindMask(master, maskId);
+            if (mask == null) yield break;
+            XNamespace ns = master.Root!.Name.Namespace;
+            foreach (XElement hawk in mask.Elements(ns + "HawkConfigurationData").Where(h => h.Attribute("LegacyVersion") == null))
+                foreach (XElement res in hawk.Descendants(ns + "Resource"))
+                {
+                    string? name = res.Attribute("Name")?.Value;
+                    if (name != null) yield return name;
+                }
+        }
+
+        /// <summary>
+        /// Anzeigename eines Herstellers aus knx_master.xml, gesucht über die KNX-Herstellerkennung
+        /// (z.B. 8 = "GIRA Giersiepen"). Liefert null, wenn die Kennung unbekannt ist.
+        /// </summary>
+        public static string? GetManufacturerName(ushort knxManufacturerId)
+        {
+            XDocument master = GetKnxMaster();
+            if (master.Root == null) return null;
+            string wanted = knxManufacturerId.ToString();
+            return master.Root
+                         .Descendants(XName.Get("Manufacturer", master.Root.Name.NamespaceName))
+                         .FirstOrDefault(m => m.Attribute("KnxManufacturerId")?.Value == wanted)
+                         ?.Attribute("Name")?.Value;
+        }
+
+        /// <summary>
+        /// Anzeigename eines Herstellers, wobei ein Projekt-Master (aus der knxproj) Vorrang hat:
+        /// dort stehen die aktuellen, in ETS sichtbaren Namen (z.B. "MDT technologies GmbH"),
+        /// während das eingebettete Asset einen älteren Stand enthält ("MDT technologies").
+        /// </summary>
+        public static string? GetManufacturerName(ushort knxManufacturerId, XDocument? projectMaster)
+        {
+            if (projectMaster?.Root != null)
+            {
+                string wanted = knxManufacturerId.ToString();
+                string? fromProject = projectMaster.Root
+                    .Descendants(XName.Get("Manufacturer", projectMaster.Root.Name.NamespaceName))
+                    .FirstOrDefault(m => m.Attribute("KnxManufacturerId")?.Value == wanted)
+                    ?.Attribute("Name")?.Value;
+                if (!string.IsNullOrEmpty(fromProject)) return fromProject;
+            }
+
+            return GetManufacturerName(knxManufacturerId);
+        }
+
+        /// <summary>
+        /// Das <c>OrderNumberFormattingScript</c>-Element eines Herstellers als XML-Fragment.
+        /// ETS6 wertet es aus, um aus den Rohbytes die angezeigte Bestellnummer zu bilden.
+        /// Liefert null, wenn der Hersteller kein Skript hinterlegt hat.
+        /// </summary>
+        public static string? GetOrderNumberScript(ushort knxManufacturerId, XDocument? projectMaster = null)
+        {
+            string wanted = knxManufacturerId.ToString();
+
+            foreach (XDocument? master in new[] { projectMaster, GetKnxMaster() })
+            {
+                if (master?.Root == null) continue;
+                XElement? manufacturer = master.Root
+                    .Descendants(XName.Get("Manufacturer", master.Root.Name.NamespaceName))
+                    .FirstOrDefault(m => m.Attribute("KnxManufacturerId")?.Value == wanted);
+                if (manufacturer == null) continue;
+
+                XElement? script = manufacturer.Element(XName.Get("OrderNumberFormattingScript", master.Root.Name.NamespaceName));
+                if (script != null && !string.IsNullOrWhiteSpace(script.Value))
+                    return "<OrderNumberFormattingScript>" + script.Value + "</OrderNumberFormattingScript>";
+            }
+
+            return null;
+        }
+
+        private static XElement? FindMask(XDocument master, string maskId)
+        {
+            if (master.Root == null) return null;
+            return master.Root.Descendants(XName.Get("MaskVersion", master.Root.Name.NamespaceName))
+                               .FirstOrDefault(mv => mv.Attribute("Id")?.Value == maskId);
+        }
+
+        private static XDocument? _master;
+
+        /// <summary>
+        /// Geparster Inhalt von knx_master.xml. Wird einmal geladen und danach wiederverwendet,
+        /// weil die Datei 1,6 MB groß ist und pro Geräteauslesung sonst erneut geparst würde.
+        /// Der zurückgegebene Baum darf nicht verändert werden.
+        /// </summary>
         public static XDocument GetKnxMaster()
         {
+            if (_master != null) return _master;
+
             var assembly = System.Reflection.Assembly.GetExecutingAssembly();
             using (Stream stream = assembly.GetManifestResourceStream("Kaenx.Konnect.Assets.knx_master.xml"))
             using (StreamReader reader = new StreamReader(stream))
             {
-                string content = reader.ReadToEnd();
-                return XDocument.Parse(content);
+                _master = XDocument.Parse(reader.ReadToEnd());
             }
-        }        
+            return _master;
+        }
         
         public static XDocument GetKnxInterfaces()
         {
