@@ -938,6 +938,13 @@ namespace Kaenx.Konnect.Classes
                         {
                             MemoryResponse response = await WaitForData<MemoryResponse>(write, _currentSeqNum);
 
+                            // Eine Fehlerantwort (APCI-Fehlerflag) bedeutet, dass das Gerät den
+                            // Schreibvorgang abgelehnt hat. Ein erneuter Versuch an derselben
+                            // Adresse scheitert identisch, deshalb sofort abbrechen.
+                            if (response.IsError)
+                                throw new Exceptions.NotSupportedException(
+                                    $"Gerät hat das Schreiben auf Adresse 0x{currentPosition:X4} abgelehnt (Fehlerantwort ohne Daten)");
+
                             if (BitConverter.ToString(response.Data) != BitConverter.ToString(data_temp.ToArray()))
                                 throw new Exception("Written Memory is not requested bytes to write");
                         }
@@ -1004,6 +1011,10 @@ namespace Kaenx.Konnect.Classes
                 MemoryResponse resp = await WaitForData<MemoryResponse>(
                     new MemoryRead(currentPosition, toRead),
                     _currentSeqNum);
+
+                if (resp.IsError)
+                    throw new Exceptions.NotSupportedException(
+                        $"Gerät hat das Lesen von Adresse 0x{currentPosition:X4} abgelehnt (Fehlerantwort ohne Daten)");
 
                 readed.AddRange(resp.Data);
                 currentPosition += toRead;
@@ -1084,6 +1095,7 @@ namespace Kaenx.Konnect.Classes
                     // Ohne Projektangabe bleibt die Maske unbekannt; sie darf nicht in die
                     // Ressourcenauflösung gelangen (dort würde 0x0FFF falsche Felder liefern).
                     MaskVersion = null;
+                    _mask = "";
                 }
             }
 

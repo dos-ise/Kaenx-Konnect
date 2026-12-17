@@ -16,6 +16,13 @@ namespace Kaenx.Konnect.EMI.DataMessages
         public uint Count { get; private set; }
         public byte[] Data { get; private set; } = Array.Empty<byte>();
 
+        /// <summary>
+        /// <c>true</c>, wenn das Gerät den Zugriff abgelehnt hat. Das Fehlerflag sitzt in Bit 6 des
+        /// APCI-Bytes; es bleibt nach dem Ausblenden der Datenbits als <see cref="Count"/> 0 übrig,
+        /// denn bei einer Fehlerantwort überträgt das Gerät grundsätzlich keine Nutzdaten.
+        /// </summary>
+        public bool IsError => Count == 0;
+
 
         public MemoryResponse(uint address, uint count, byte[] data)
         {

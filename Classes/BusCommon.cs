@@ -164,21 +164,18 @@ namespace Kaenx.Konnect.Classes
         }
 
         /// <summary>
-        /// Schreibt Bit 0 des Programmiermodus und prüft die Übernahme durch das Gerät.
+        /// Schreibt den Programmiermodus und prüft die Übernahme. Weicht die Ressourcenangabe der
+        /// Maske von der tatsächlichen Geräteimplementierung ab (z. B. MV-0705: Master-Datei nennt
+        /// Standardspeicher 96, das Gerät beantwortet nur die System-Property 54), wird die jeweils
+        /// andere Zugriffsart versucht.
         /// </summary>
-        /// <remarks>
-        /// Das Byte enthält weitere Statusbits, deren Bedeutung von der Maske abhängt. Kann das
-        /// aktuelle Byte nicht gelesen werden, wird deshalb nicht geschrieben (sonst würden diese
-        /// Bits überschrieben). Bei BCU1-Geräten entspricht der Programmiermodus dem gesamten Byte
-        /// an Adresse 96, daher enthält <see cref="DeviceResource.Flavour"/> hierfür den Hinweis.
-        /// </remarks>
         private static async Task<bool> WriteProgrammingMode(BusDevice device, bool enable)
         {
             DeviceResource resource = await device.GetResource("ProgrammingMode");
             byte[] current = await ReadProgrammingModeBytes(device);
 
-            // BCU1 speichert den Programmiermodus als eigenes Byte; bei allen anderen Masken ist
-            // Bit 0 nur ein Teil eines Statusbytes.
+            // BCU1 und kompatible Masken speichern den Programmiermodus als eigenes Byte; bei allen
+            // anderen Masken ist Bit 0 nur ein Teil eines Statusbytes.
             bool wholeByte = resource.Flavour == "ProgrammingMode_Bcu1";
 
             if (current.Length == 0 && !wholeByte)
@@ -186,25 +183,99 @@ namespace Kaenx.Konnect.Classes
                     "Programmiermodus konnte nicht gelesen werden; Schreiben würde andere Statusbits überschreiben");
 
             byte baseValue = current.Length > 0 ? current[0] : (byte)0x00;
-            byte newValue = enable
-                ? (byte)(baseValue | 0x01)
-                : (byte)(baseValue & 0xFE);
-
-            if (current.Length > 0 && wholeByte)
+            byte newValue;
+            if (wholeByte)
                 newValue = enable ? (byte)0x01 : (byte)0x00;
+            else
+                newValue = enable ? (byte)(baseValue | 0x01) : (byte)(baseValue & 0xFE);
 
-            await device.ResourceWrite("ProgrammingMode", new byte[] { newValue }, waitForResponse: true);
+            // Erste Wahl ist die Zugriffsart aus der Master-Datei; die Alternative greift nur, wenn
+            // das Gerät sie ablehnt.
+            foreach (DeviceResourceAccess access in Alternatives(resource))
+            {
+                try
+                {
+                    await WriteVia(device, access, newValue);
+                }
+                catch (Exceptions.NotSupportedException)
+                {
+                    continue;
+                }
 
-            byte[] verify = await ReadProgrammingModeBytes(device);
-            if (verify.Length == 0)
-                throw new InvalidOperationException("Programmiermodus konnte nach dem Schreiben nicht zurückgelesen werden");
+                byte[] verify = await ReadProgrammingModeBytes(device);
+                if (verify.Length == 0)
+                    throw new InvalidOperationException("Programmiermodus konnte nach dem Schreiben nicht zurückgelesen werden");
 
-            bool accepted = (verify[0] & 0x01) != 0;
-            if (accepted != enable)
-                throw new InvalidOperationException(
-                    $"Gerät hat den Programmiermodus nicht übernommen (gesendet: {(enable ? "Ein" : "Aus")}, gelesen: {(accepted ? "Ein" : "Aus")})");
+                bool accepted = (verify[0] & 0x01) != 0;
+                if (accepted != enable)
+                    throw new InvalidOperationException(
+                        $"Gerät hat den Programmiermodus nicht übernommen (gesendet: {(enable ? "Ein" : "Aus")}, gelesen: {(accepted ? "Ein" : "Aus")})");
 
-            return accepted;
+                return accepted;
+            }
+
+            throw new Exceptions.NotSupportedException(
+                "Gerät hat das Schreiben des Programmiermodus auf allen bekannten Wegen abgelehnt");
+        }
+
+        /// <summary>
+        /// Mögliche Zugriffsarten für den Programmiermodus: die von der Maske vorgegebene zuerst,
+        /// danach die jeweils andere Variante.
+        /// </summary>
+        private static IEnumerable<DeviceResourceAccess> Alternatives(DeviceResource resource)
+        {
+            yield return new DeviceResourceAccess(resource.AddressSpace, resource.Address, resource.InterfaceObjectRef, resource.PropertyID);
+
+            if (resource.AddressSpace == AddressSpace.SystemProperty)
+                yield return new DeviceResourceAccess(AddressSpace.StandardMemory, 96, 0, 0);
+            else
+                yield return new DeviceResourceAccess(AddressSpace.SystemProperty, 0, 0, 54);
+        }
+
+        private sealed class DeviceResourceAccess
+        {
+            public AddressSpace AddressSpace { get; }
+            public uint Address { get; }
+            public uint InterfaceObjectRef { get; }
+            public uint PropertyID { get; }
+
+            public DeviceResourceAccess(AddressSpace addressSpace, uint address, uint interfaceObjectRef, uint propertyId)
+            {
+                AddressSpace = addressSpace;
+                Address = address;
+                InterfaceObjectRef = interfaceObjectRef;
+                PropertyID = propertyId;
+            }
+        }
+
+        private static async Task WriteVia(BusDevice device, DeviceResourceAccess access, byte value)
+        {
+            switch (access.AddressSpace)
+            {
+                case AddressSpace.SystemProperty:
+                    // PID 54 führt den Programmiermodus in Bit 0; die übrigen Bits bleiben erhalten.
+                    byte baseValue = 0x00;
+                    try
+                    {
+                        byte[] read = await device.PropertyReadSafeAsync(access.InterfaceObjectRef, access.PropertyID, 1);
+                        if (read.Length > 0) baseValue = read[0];
+                    }
+                    catch
+                    {
+                        // Property nicht lesbar: nur das Programmiermodus-Bit schreiben.
+                    }
+
+                    byte newValue = (byte)((baseValue & 0xFE) | (value & 0x01));
+                    await device.PropertyWrite(access.InterfaceObjectRef, access.PropertyID, new byte[] { newValue }, waitForResp: true);
+                    return;
+
+                case AddressSpace.StandardMemory:
+                    await device.MemoryWrite(access.Address, new byte[] { (byte)(value & 0x01) }, null, false);
+                    return;
+
+                default:
+                    throw new Exceptions.NotSupportedException($"Zugriffsart {access.AddressSpace} wird für den Programmiermodus nicht unterstützt");
+            }
         }
 
         /// <summary>
