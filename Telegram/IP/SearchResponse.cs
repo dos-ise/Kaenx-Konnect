@@ -48,37 +48,12 @@ namespace Kaenx.Konnect.Telegram.IP
 
         public override void Parse(byte[] data)
         {
-            IEnumerable<byte> _data = data;
+            if (data.Length < 2)
+                throw new ArgumentException("Antwort ist zu kurz für einen KNXnet/IP-Header.");
+
             Header.Parse(data);
-            _data = _data.Skip(Header.HeaderLength);
-
-            HpaiContent hpai = new HpaiContent(_data.ToArray());
-            Contents.Add(hpai);
-            _data = _data.Skip(hpai.Length);
-
-            while(_data.Any())
-            {
-                DibTypes dibType = (DibTypes)_data.ElementAt(1);
-
-                switch(dibType)
-                {
-                    case DibTypes.DeviceInfo:
-                        DeviceInfo deviceInfo = new DeviceInfo(_data.ToArray());
-                        Contents.Add(deviceInfo);
-                        _data = _data.Skip(deviceInfo.Length);
-                        break;
-                    case DibTypes.SuppSvcFamilies:
-                        SupportedServiceFamilies suppSvcFamilies = new SupportedServiceFamilies(_data.ToArray());
-                        Contents.Add(suppSvcFamilies);
-                        _data = _data.Skip(suppSvcFamilies.Length);
-                        break;
-                    default:
-                        // Unknown DIB type, stop parsing
-                        Debug.WriteLine($"Unknown DIB type: {_data.ElementAt(1)}, stopping parsing.");
-                        _data = _data.Skip(_data.First());
-                        break;
-                }
-            }
+            Contents.Clear();
+            ParseContents(data, Header.HeaderLength);
         }
     }
 }
